@@ -268,7 +268,7 @@ start()
 ### 7.1 实时分析（不落子）
 
 ```
-kata-analyze <color> <interval_cs> rootInfo ownership pvVisits minmoves 1 maxmoves <N>
+kata-analyze <color> <interval_cs> rootInfo true ownership true pvVisits true minmoves 1 maxmoves <N>
 ```
 
 - `<interval_cs>` = UI 毫秒 / 100？**注意**：单位为厘秒（1/100 秒），100 ms → `10`；50 ms → `5`；200 ms → `20`；500 ms → `50`（允许小数如 `2.5` 表示 25 ms，M0 核对）。
@@ -283,7 +283,7 @@ kata-analyze <color> <interval_cs> rootInfo ownership pvVisits minmoves 1 maxmov
 1. 先设预算：
    - 时间档 T 秒 → kata-time_settings <...>（具体形式见 §13.4-5 核对）
    - 访问数档 N → prep：cfg maxVisits=N（重启）或 ⚠ kata-set-params {"maxVisits":N}
-2. 发：kata-search_analyze_cancellable <color> <interval_cs> rootInfo ownership pvVisits maxmoves <N>
+2. 发：kata-search_analyze_cancellable <color> <interval_cs> rootInfo true ownership true pvVisits true maxmoves <N>
 3. 流：info/rootInfo/ownership 行 → AnalyzeParser → UI
 4. 终结：
    - 正常：`play <vertex|pass|resign>`
@@ -430,7 +430,7 @@ data class RootInfo(val visits: Int?, val winrate: Float?, val scoreLead: Float?
 - 用 `androidTest` 或 debug 调试页手动跑：
   1. 启动 → `name` → Ready（记录耗时）；
   2. `boardsize 19`、`clear_board`、`play B D4`、`undo`；
-  3. `kata-analyze b 10 rootInfo ownership pvVisits`，断言 3 s 内 ≥ 10 帧且 `ownership.size==361`；
+  3. `kata-analyze b 10 rootInfo true ownership true pvVisits true`，断言 3 s 内 ≥ 10 帧且 `ownership.size==361`；
   4. `cancelActive()` 后 1 s 内回到 Ready，可立即发下一条；
   5. `kata-search_analyze_cancellable` 正常完成（`play X`）与取消（`play cancelled`）两条路径；
   6. `kill -9` 引擎 → 1 s 内检测到 → 自动重启 → Ready；
@@ -481,7 +481,7 @@ data class RootInfo(val visits: Int?, val winrate: Float?, val scoreLead: Float?
 | 1 | `name` 响应精确字节（是否 `= KataGo\n\n`） | 按 F2 解析 |
 | 2 | 启动期 stderr 有无输出、有无可用于进度提示的关键字 | 若无 → 保持不确定进度 |
 | 3 | 启动到 Ready 的 warm 耗时与首载耗时 | 首载 1–2 min 量级 |
-| 4 | `kata-analyze b 10 rootInfo ownership pvVisits` 输出样本；`interval` 小数/厘秒行为 | 每 100 ms 一行 |
+| 4 | `kata-analyze b 10 rootInfo true ownership true pvVisits true` 输出样本；`interval` 小数/厘秒行为 | 每 100 ms 一行 |
 | 5 | `kata-analyze` 取消（写空行）后终结行是否为单独空行；流中多行之间无空行 | 是 |
 | 6 | `kata-search_analyze_cancellable` 正常 `play xxx` / 取消 `play cancelled` 的格式；取消后会不会先来真实 move | 两路都要处理 |
 | 7 | `kata-time_settings` 各形式下 AI 思考时间是否精确（时间档映射） | 例：5 s 档 ≈ 5 s 输出 |

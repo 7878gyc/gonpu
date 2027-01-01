@@ -161,7 +161,7 @@ class EngineFacadeTest {
         assertTrue(facade.startAnalyze('b', intervalMs = 100, maxMoves = 5))
         assertTrue(facade.state is EngineState.Analyzing)
         assertEquals(
-            "kata-analyze B 10 rootInfo ownership pvVisits maxmoves 5",
+            "kata-analyze B 10 rootInfo true ownership true pvVisits true maxmoves 5",
             ep.written.last(),
         )
 
@@ -197,7 +197,7 @@ class EngineFacadeTest {
         assertTrue(facade.startSearch('W', 100, onEnd = { end = it }))
         assertTrue(facade.state is EngineState.Searching)
         assertEquals(
-            "kata-search_analyze_cancellable W 10 rootInfo ownership pvVisits maxmoves 5",
+            "kata-search_analyze_cancellable W 10 rootInfo true ownership true pvVisits true maxmoves 5",
             ep.written.last(),
         )
 
@@ -296,17 +296,17 @@ class EngineFacadeTest {
     @Test
     fun analyzeCommandUsesCentisecondsAndFlags() {
         assertEquals(
-            "kata-analyze B 10 rootInfo ownership pvVisits maxmoves 5",
+            "kata-analyze B 10 rootInfo true ownership true pvVisits true maxmoves 5",
             EngineFacade.buildAnalyzeCommand("kata-analyze", 'b', 100),
         )
         assertEquals(
-            "kata-analyze W 2.5 rootInfo maxmoves 3",
+            "kata-analyze W 2.5 rootInfo true maxmoves 3",
             EngineFacade.buildAnalyzeCommand(
                 "kata-analyze", 'W', 25, maxMoves = 3, ownership = false, pvVisits = false,
             ),
         )
         assertEquals(
-            "kata-search_analyze_cancellable B 5 rootInfo ownership pvVisits maxmoves 10",
+            "kata-search_analyze_cancellable B 5 rootInfo true ownership true pvVisits true maxmoves 10",
             EngineFacade.buildAnalyzeCommand("kata-search_analyze_cancellable", 'B', 50, maxMoves = 10),
         )
     }

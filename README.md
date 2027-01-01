@@ -65,9 +65,10 @@ M0 已按技术方案 §3 落地核心接口（`EngineFacade` / `GtpSession` / `
      解压出来（用 7-Zip；它用了 7z 的 ARM64 BCJ 过滤器，手机端纯 Java 解不了）。
    - 把解压目录里的 `runtime/lib/arm64-v8a/` 与 `runtime/hexagon/v73/`（按你机型 HTP 版本选目录）
      整个传到手机，如 `/sdcard/Download/runtime/`（含子目录）。
-   - 调试页点「导入运行库(全选 lib 与 hexagon 文件)」：
-     1. 进入 `lib/arm64-v8a`，全选里面的文件（约 50 个 `.so`）→ 确定；
-     2. 再点一次，进入 `hexagon/v73`，全选里面的文件（17 个 skel / cat / DSP 库）→ 确定。
+   - 调试页点 **「选文件夹导入运行库」**（推荐，只需授权一次目录）：在系统文件选择器里选中
+     `runtime` 或包含它的上级目录（如 `Download`），点「使用此文件夹」允许访问，App 递归扫描
+     并导入其中所有 `.so` / `.cat`（无用的大库自动跳过，已存在且大小相同的文件跳过）。
+     - 也可以点「选文件(多选)」，分别全选 `lib/arm64-v8a` 与 `hexagon/v73` 里的文件导入。
    - App 按 **ELF 架构**自动归位（不依赖文件名）：ELF64/AArch64 → `files/runtimes/`；
      ELF32/QDSP6 与 `.cat` → `files/runtimes/hexagon/`，并镜像到 `models/hexagon/`；
      同时从 `/vendor/lib64` 复制 `libcdsprpc.so` 到 `files/lib/`。

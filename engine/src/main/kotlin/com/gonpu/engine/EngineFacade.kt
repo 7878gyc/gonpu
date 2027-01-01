@@ -419,9 +419,11 @@ class EngineFacade(
             require(maxMoves in 1..50) { "maxMoves out of range 1..50" }
             val sb = StringBuilder(64)
             sb.append(verb).append(' ').append(c).append(' ').append(formatIntervalCs(intervalMs))
-            sb.append(" rootInfo")
-            if (ownership) sb.append(" ownership")
-            if (pvVisits) sb.append(" pvVisits")
+            // 注意：解析器要求每个 key 后面都跟一个值（布尔只认 true/false），
+            // 写成 `rootInfo` 不带值会被判 "Could not parse analyze arguments"。
+            sb.append(" rootInfo true")
+            if (ownership) sb.append(" ownership true")
+            if (pvVisits) sb.append(" pvVisits true")
             sb.append(" maxmoves ").append(maxMoves)
             return sb.toString()
         }

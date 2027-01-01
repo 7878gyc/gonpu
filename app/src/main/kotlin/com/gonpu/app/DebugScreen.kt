@@ -77,6 +77,11 @@ fun DebugScreen(vm: DebugViewModel) {
         ActivityResultContracts.OpenMultipleDocuments(),
     ) { uris -> vm.importRuntime(uris) }
 
+    // SAF 目录授权：选一次文件夹（如解压出的 runtime/ 或 Download/），递归导入
+    val runtimeTreeLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.OpenDocumentTree(),
+    ) { uri -> if (uri != null) vm.importRuntimeTree(uri) }
+
     // 旧系统（Android 10–12）若模型放在 /sdcard 自由目录，需要存储权限；13+ 用 SAF 即可
     var storageMsg by remember { mutableStateOf("") }
     val permissionLauncher = rememberLauncherForActivityResult(
@@ -144,7 +149,13 @@ fun DebugScreen(vm: DebugViewModel) {
             Spacer(Modifier.height(8.dp))
         }
 
-        ModelCard(ui, vm, onPickFiles = { importLauncher.launch(arrayOf("*/*")) }, onAskStorage = askStorage, onImportRuntime = { runtimeLauncher.launch(arrayOf("*/*")) })
+        ModelCard(
+            ui, vm,
+            onPickFiles = { importLauncher.launch(arrayOf("*/*")) },
+            onAskStorage = askStorage,
+            onImportRuntimeFolder = { runtimeTreeLauncher.launch(null) },
+            onImportRuntime = { runtimeLauncher.launch(arrayOf("*/*")) },
+        )
         Spacer(Modifier.height(8.dp))
 
         ActionsCard(ui, vm, command, { command = it }, { vm.sendCommand(command); command = "" })
@@ -248,6 +259,7 @@ private fun ModelCard(
     vm: DebugViewModel,
     onPickFiles: () -> Unit,
     onAskStorage: () -> Unit,
+    onImportRuntimeFolder: () -> Unit,
     onImportRuntime: () -> Unit,
 ) {
     Card(Modifier.fillMaxWidth()) {
@@ -272,10 +284,17 @@ private fun ModelCard(
             Spacer(Modifier.height(4.dp))
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                 OutlinedButton(
-                    onClick = onImportRuntime,
-                    modifier = Modifier.weight(1f),
+                    onClick = onImportRuntimeFolder,
+                    enabled = !ui.runtimeBusy,
+                    modifier = Modifier.weight(1.15f),
                     contentPadding = PaddingValues(horizontal = 4.dp, vertical = 4.dp),
-                ) { Text("导入运行库(全选 lib 与 hexagon 文件)", fontSize = 11.sp, maxLines = 1, softWrap = false) }
+                ) { Text("选文件夹导入运行库", fontSize = 11.sp, maxLines = 1, softWrap = false) }
+                OutlinedButton(
+                    onClick = onImportRuntime,
+                    enabled = !ui.runtimeBusy,
+                    modifier = Modifier.weight(0.85f),
+                    contentPadding = PaddingValues(horizontal = 4.dp, vertical = 4.dp),
+                ) { Text("选文件(多选)", fontSize = 11.sp, maxLines = 1, softWrap = false) }
             }
             Text(
                 ui.runtimeStatus.ifEmpty { "运行库状态未知" },
@@ -284,7 +303,7 @@ private fun ModelCard(
                     MaterialTheme.colorScheme.secondary else MaterialTheme.colorScheme.tertiary,
             )
             Text(
-                "用法：把 runtime.7z 在 PC 上解压，点上面的按钮，先选中 lib/arm64-v8a 里全部文件，再选一次 hexagon/vNN 里全部文件（脚本按 ELF 架构自动放进 runtimes/ 与 runtimes/hexagon/）",
+                "用法：把 runtime.7z 在 PC 上解压，整个 runtime 文件夹传到手机；点「选文件夹导入运行库」，选 runtime（或它的上级目录）并在系统弹窗里允许访问即可，自动递归导入 lib/arm64-v8a 与 hexagon/vNN（按 ELF 架构归位，同大小文件跳过）。也可点「选文件」手动多选。",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.tertiary,
             )

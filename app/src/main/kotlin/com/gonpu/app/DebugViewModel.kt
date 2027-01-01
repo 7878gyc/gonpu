@@ -5,6 +5,7 @@ import android.net.Uri
 import android.os.Build
 import android.os.SystemClock
 import android.provider.OpenableColumns
+import androidx.documentfile.provider.DocumentFile
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.gonpu.engine.EngineFacade
@@ -664,6 +665,106 @@ class DebugViewModel(app: Application) : AndroidViewModel(app) {
             syncHexagonToModels(rt, a)
             stageFastRpcIfNeeded()
             appendGtp("运行库导入: 宿主 ${placedHost.size} 个 [${placedHost.joinToString()}], hexagon ${placedHex.size} 个 [${placedHex.joinToString()}]")
+            refreshRuntimeStatus()
+            appendGtp("运行库状态: ${_ui.value.runtimeStatus}")
+        }
+    }
+
+    /**
+     * 通过 SAF 目录授权（OpenDocumentTree）一次性递归导入整个 runtime 文件夹：
+     * 用户只需选一次文件夹（例如解压出的 `runtime/`，或包含它的 Download 目录），
+     * 免去手动全选几十个文件。按 ELF 架构自动归位（AArch64 → runtimes/；
+     * QDSP6 / .cat → runtimes/hexagon/），已存在且大小相同的文件直接跳过。
+     */
+    fun importRuntimeTree(treeUri: Uri) {
+        val a = getApplication<Application>()
+        try {
+            a.contentResolver.takePersistableUriPermission(
+                treeUri,
+                android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION,
+            )
+        } catch (_: Exception) {
+        }
+        viewModelScope.launch(Dispatchers.IO) {
+            val root = runCatching { DocumentFile.fromTreeUri(a, treeUri) }.getOrNull()
+            if (root == null || !root.isDirectory) {
+                appendGtp("无法读取所选文件夹（请用系统文件选择器里的「使用此文件夹」）")
+                return@launch
+            }
+            val files = mutableListOf<DocumentFile>()
+            fun walk(dir: DocumentFile, depth: Int) {
+                if (depth > 8) return
+                val children = runCatching { dir.listFiles() }.getOrNull() ?: return
+                for (c in children) {
+                    if (c.isDirectory) walk(c, depth + 1)
+                    else if (c.isFile) files.add(c)
+                }
+            }
+            walk(root, 0)
+
+            val rt = runtimesDir()
+            val hex = File(rt, "hexagon")
+            val libDir = File(a.filesDir, "lib")
+            val skip = listOf(
+                "libkatago", "libpython", "libsdl2", "libopencv", "libmain.so",
+                "libimgtosgf", "libleelaz",
+            )
+            val candidates = files.filter { f ->
+                val n = f.name?.lowercase() ?: ""
+                (n.endsWith(".so") || n.endsWith(".cat")) && skip.none { n.startsWith(it) }
+            }
+            if (candidates.isEmpty()) {
+                appendGtp("所选文件夹里没找到 .so/.cat（共 ${files.size} 个文件）：请确认选的是解压出的 runtime 文件夹")
+                refreshRuntimeStatus()
+                return@launch
+            }
+            _ui.update { it.copy(runtimeBusy = true, runtimeStatus = "导入中… 0/${candidates.size}") }
+            var host = 0
+            var hexN = 0
+            var skipped = 0
+            var failed = 0
+            try {
+                var idx = 0
+                for (doc in candidates) {
+                    idx++
+                    val name = doc.name ?: continue
+                    val lower = name.lowercase()
+                    val uri = doc.uri
+                    val kind = classifyRuntimeFile(a, uri, name)
+                    val isDsp = kind == ElfKind.HEXAGON_DSP || lower.endsWith(".cat")
+                    val dest = when {
+                        lower.startsWith("libcdsprpc") && !isDsp -> File(libDir, name)
+                        isDsp -> File(hex, name)
+                        else -> File(rt, name)
+                    }
+                    try {
+                        val size = doc.length()
+                        if (dest.isFile && size > 0 && dest.length() == size) {
+                            skipped++
+                        } else {
+                            dest.parentFile?.mkdirs()
+                            val input = a.contentResolver.openInputStream(uri)
+                                ?: throw IllegalStateException("无法打开")
+                            input.use { i -> dest.outputStream().use { o -> i.copyTo(o) } }
+                        }
+                        if (isDsp) hexN++ else host++
+                    } catch (e: Exception) {
+                        failed++
+                        appendGtp("导入失败 $name: ${e.message}")
+                    }
+                    if (idx % 5 == 0 || idx == candidates.size) {
+                        _ui.update {
+                            it.copy(runtimeStatus = "导入中… $idx/${candidates.size}（host $host / hexagon $hexN，跳过同大小 $skipped）")
+                        }
+                    }
+                }
+                normalizeRuntimeLayout()
+                syncHexagonToModels(rt, a)
+                stageFastRpcIfNeeded()
+                appendGtp("运行库文件夹导入: host $host, hexagon $hexN, 同大小跳过 $skipped, 失败 $failed")
+            } finally {
+                _ui.update { it.copy(runtimeBusy = false) }
+            }
             refreshRuntimeStatus()
             appendGtp("运行库状态: ${_ui.value.runtimeStatus}")
         }

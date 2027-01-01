@@ -391,7 +391,7 @@ analysisPVLen = 10
 
 **5.4.3 AI 行棋流程**
 
-- 玩家落子 → 引擎 `play <color> <vertex>` 同步确认 → 发 `kata-search_analyze_cancellable <aiColor> <interval_cs> rootInfo ownership pvVisits …` → 流式更新候选点与胜率 → 收到终局 `play <move>` 后由 App 发 `play <color> <move>` 落在棋盘（`play resign` 则判 AI 认输；取消返回 `play cancelled`）。
+- 玩家落子 → 引擎 `play <color> <vertex>` 同步确认 → 发 `kata-search_analyze_cancellable <aiColor> <interval_cs> rootInfo true ownership true pvVisits true …` → 流式更新候选点与胜率 → 收到终局 `play <move>` 后由 App 发 `play <color> <move>` 落在棋盘（`play resign` 则判 AI 认输；取消返回 `play cancelled`）。
 - AI 思考期间：棋盘只读、显示"AI 思考中 · 已思考 1.2 s · 600 visits"；提供"停止思考"（写空行取消，引擎返回 `play cancelled`；若取消同时已返回真实 `play <move>`，则默认直接采用该手并提示"AI 已落子"，避免 UI 与引擎棋盘不一致）。
 - 玩家在 AI 思考中点到棋盘：提示"AI 正在思考"，不排队。
 - 对局与分析共用同一引擎进程，串行命令队列，避免交叉输出（分析流未结束时禁止再发新分析）。
@@ -408,7 +408,7 @@ analysisPVLen = 10
 **5.5.1 分析模式**
 
 - 入口：对弈界面"分析"开关（侧栏/底部面板）或独立"分析"标签（更简洁：与对弈同一棋盘，模式切换）。
-- 命令：`kata-analyze <color> <interval_cs> rootInfo ownership pvVisits`；`interval_cs` 单位为**厘秒**（UI 选 100 ms 即传 `10`；50/100/200/500 ms → `5/10/20/50`）。
+- 命令：`kata-analyze <color> <interval_cs> rootInfo true ownership true pvVisits true`；`interval_cs` 单位为**厘秒**（UI 选 100 ms 即传 `10`；50/100/200/500 ms → `5/10/20/50`）。
 - 展示：
   - **胜率条**：当前行棋方视角，随流更新；标注黑/白胜率；可切黑/白视角。
   - **目差**：`scoreLead` 带符号，单位"目"；同时显示 `visits` 与 `nps`。
@@ -522,7 +522,7 @@ App 启动 → 读配置/当前模型 → 有模型? ─否→ 首次向导
 ### 7.2 人机一手（端到端）
 
 1. 玩家点 D4 → 本地合法性判定通过 → 棋盘先落子（乐观更新）→ 发送 `play B D4` 等 `=` 确认；若失败则回滚并提示。
-2. 发送 `kata-search_analyze_cancellable W 10 rootInfo ownership pvVisits maxmoves 10`（思考预算由设置决定：时间档走 `kata-time_settings`，访问数档见 M0 核对结论）。
+2. 发送 `kata-search_analyze_cancellable W 10 rootInfo true ownership true pvVisits true maxmoves 10`（思考预算由设置决定：时间档走 `kata-time_settings`，访问数档见 M0 核对结论）。
 3. 读取协程逐行解析 `info/rootInfo/ownership` → 节流合并 → UI 更新胜率条/候选点/形势。
 4. 引擎输出终局行 `play Q16`（或 `play pass` / `play resign` / 取消时 `play cancelled`）→ App 发 `play W Q16` 落子 → AI 思考状态结束。
 5. 进入玩家回合；若开启 pondering 则发 `kata-analyze B …`（P1/可选）。
