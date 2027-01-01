@@ -73,14 +73,15 @@ jobs:
             engine/build/test-results/
           if-no-files-found: ignore
 
-      # 非 PR 的构建结束后推送 Telegram 通知。
-      # 成功时把 APK 作为文档一起发送（文件名 <repo>-debug-<sha>.apk），消息标题与内容都带仓库名；
-      # 构建失败或 APK 不存在时只发文本消息。
+      # 非 PR 的构建结束后推送 Telegram 通知（两步，避免大文件上传拖住整个 job）：
+      #   1) 先发文本消息（小请求，通常 1 秒内到）；
+      #   2) 若构建成功且有 APK，再把 APK 作为文档发送（单次尝试，带连接/总时长/低速保护）。
+      # 消息标题与正文都带仓库名；附件名为 <repo>-debug-<sha>.apk。
       # 需要的仓库 Secrets（Settings → Secrets and variables → Actions）：
       #   TELEGRAM_BOT_TOKEN          必填  BotFather 提供的 bot token
       #   TELEGRAM_CHAT_ID            必填  目标 chat / group / channel id（群组通常是负数）
       #   TELEGRAM_MESSAGE_THREAD_ID  可选  话题（topic）的 message_thread_id
-      # 未配置时自动跳过，不影响构建结果。
+      # 未配置时自动跳过，不影响构建结果；上传失败只记 warning，APK 仍在 Actions Artifacts。
       - name: Notify Telegram
         if: always() && github.event_name != 'pull_request'
         env:
@@ -115,11 +116,11 @@ jobs:
             ICON="❌"; TITLE="构建失败"
           fi
 
+          DOC_NAME="${REPO_NAME}-debug-${SHORT_SHA}.apk"
           if [ -n "$APK_PATH" ] && [ -f "$APK_PATH" ]; then
-            DOC_NAME="${REPO_NAME}-debug-${SHORT_SHA}.apk"
-            ARTIFACT_LINE="APK 产物: <code>$(esc "$DOC_NAME")</code>（见附件）"
+            ARTIFACT_LINE="APK 产物: <code>$(esc "$DOC_NAME")</code>（$(du -h "$APK_PATH" | cut -f1)，随后作为附件发送，也可在 Actions Artifacts 下载）"
           elif [ "$JOB_STATUS" = "success" ]; then
-            ARTIFACT_LINE="APK 产物: 未找到 APK 文件"
+            ARTIFACT_LINE="APK 产物: 未找到 APK 文件（见 Actions Artifacts）"
           else
             ARTIFACT_LINE="APK 产物: 未生成（状态: $(esc "$JOB_STATUS")）"
           fi
@@ -136,36 +137,43 @@ jobs:
             "${ARTIFACT_LINE}" \
             "<a href=\"${RUN_URL}\">查看运行日志</a>")
 
-          # 1) 有 APK：sendDocument（caption 即上面的通知文本）
-          if [ -n "$APK_PATH" ] && [ -f "$APK_PATH" ]; then
-            SEND_ARGS=(-fsS --retry 3 --retry-delay 2 --max-time 180
-              -F "chat_id=${TELEGRAM_CHAT_ID}"
-              -F "parse_mode=HTML"
-              -F "disable_web_page_preview=true"
-              --form-string "caption=${TEXT}")
-            if [ -n "${TELEGRAM_MESSAGE_THREAD_ID:-}" ]; then
-              SEND_ARGS+=(-F "message_thread_id=${TELEGRAM_MESSAGE_THREAD_ID}")
-            fi
-            SEND_ARGS+=(-F "document=@${APK_PATH};filename=${DOC_NAME}")
-            if curl "${SEND_ARGS[@]}" "${API}/sendDocument" -o /tmp/telegram_resp.json; then
-              echo "Telegram notification sent with APK (${DOC_NAME}, $(du -h "$APK_PATH" | cut -f1))."
-              exit 0
-            fi
-            echo "::warning::sendDocument failed, falling back to text: $(cat /tmp/telegram_resp.json 2>/dev/null || true)"
-          fi
-
-          # 2) 无 APK / 失败 / 文档发送失败：文本消息
-          CURL_ARGS=(-fsS --retry 3 --retry-delay 2 --max-time 20
+          # ---- 1) 文本消息先发（小请求，快速到达） ----
+          MSG_ARGS=(-sS --connect-timeout 10 --max-time 25 --retry 1 --retry-delay 2
             --data-urlencode "chat_id=${TELEGRAM_CHAT_ID}"
             --data-urlencode "parse_mode=HTML"
             --data-urlencode "disable_web_page_preview=true"
             --data-urlencode "text=${TEXT}")
           if [ -n "${TELEGRAM_MESSAGE_THREAD_ID:-}" ]; then
-            CURL_ARGS+=(--data-urlencode "message_thread_id=${TELEGRAM_MESSAGE_THREAD_ID}")
+            MSG_ARGS+=(--data-urlencode "message_thread_id=${TELEGRAM_MESSAGE_THREAD_ID}")
+          fi
+          MSG_HTTP=$(curl "${MSG_ARGS[@]}" "${API}/sendMessage" -o /tmp/telegram_msg.json -w '%{http_code}' || true)
+          if [ "$MSG_HTTP" = "200" ]; then
+            echo "Telegram text notification sent."
+          else
+            echo "::warning::Telegram text notification failed (HTTP ${MSG_HTTP:-?}): $(head -c 300 /tmp/telegram_msg.json 2>/dev/null || true)"
           fi
 
-          if curl "${CURL_ARGS[@]}" "${API}/sendMessage" -o /tmp/telegram_resp.json; then
-            echo "Telegram notification sent (text only)."
-          else
-            echo "::warning::Telegram notification failed: $(cat /tmp/telegram_resp.json 2>/dev/null || true)"
+          # ---- 2) APK 附件：单次尝试；慢速/卡死时按保护阈值尽早失败，不重试、不拖死 job ----
+          if [ -n "$APK_PATH" ] && [ -f "$APK_PATH" ]; then
+            DOC_CAPTION=$(printf '%s\n' \
+              "<b>📦 $(esc "$DOC_NAME")</b>" \
+              "<b>仓库:</b> $(esc "$REPO") · <b>分支:</b> $(esc "$BRANCH") · <b>提交:</b> ${SHORT_SHA}" \
+              "<a href=\"${RUN_URL}\">运行日志</a>")
+            SEND_ARGS=(-sS --connect-timeout 15 --max-time 300 --speed-limit 2048 --speed-time 60
+              -F "chat_id=${TELEGRAM_CHAT_ID}"
+              -F "parse_mode=HTML"
+              -F "disable_web_page_preview=true"
+              --form-string "caption=${DOC_CAPTION}")
+            if [ -n "${TELEGRAM_MESSAGE_THREAD_ID:-}" ]; then
+              SEND_ARGS+=(-F "message_thread_id=${TELEGRAM_MESSAGE_THREAD_ID}")
+            fi
+            SEND_ARGS+=(-F "document=@${APK_PATH};filename=${DOC_NAME}")
+            T0=$(date +%s)
+            DOC_HTTP=$(curl "${SEND_ARGS[@]}" "${API}/sendDocument" -o /tmp/telegram_doc.json -w '%{http_code}' || true)
+            if [ "$DOC_HTTP" = "200" ]; then
+              echo "Telegram APK sent: ${DOC_NAME} ($(du -h "$APK_PATH" | cut -f1)) in $(( $(date +%s) - T0 ))s."
+            else
+              echo "::warning::Telegram APK upload failed/timed out (HTTP ${DOC_HTTP:-?}) after $(( $(date +%s) - T0 ))s: $(head -c 300 /tmp/telegram_doc.json 2>/dev/null || true)"
+              echo "APK 仍可在 Actions Artifacts 下载（gonpu-debug-apk-${SHA}）。"
+            fi
           fi

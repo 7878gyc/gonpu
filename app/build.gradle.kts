@@ -46,6 +46,10 @@ android {
     }
 
     packaging {
+        dex {
+            // 压缩 classes.dex（默认 0% 存储，APK 约 28MB；压缩后约 12MB，便于分发/上传）
+            useLegacyPackaging = true
+        }
         jniLibs {
             // libkatago.so 实际是 PIE 可执行文件：必须解压落盘才能被 ProcessBuilder 执行
             useLegacyPackaging = true

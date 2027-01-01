@@ -69,10 +69,11 @@ CI（[android.yml](.github/workflows/android.yml)）在每次 push / PR 时执�
 
 1. 下载引擎二进制并校验是 ELF；
 2. `./gradlew :engine:test`（单测）；
-3. `./gradlew :app:assembleDebug`（产出 debug APK，`extractNativeLibs=true`，引擎随包解压）；
+3. `./gradlew :app:assembleDebug`（产出 debug APK：约 13 MB，引擎与 dex 均压缩存储、安装时解压）；
 4. 上传 APK 与测试报告为构建产物（Actions → 对应运行 → Artifacts）；
-5. 推送 Telegram 构建通知：成功时把 **APK 作为文档一起发送**（文件名 `gonpu-debug-<短sha>.apk`），
-   消息标题与正文都带仓库名，附分支、提交、触发者、运行链接；失败时只发文本。
+5. 推送 Telegram 构建通知：**先发文本消息**（标题带仓库名、分支、提交、产物名、运行链接），
+   再把 **APK 作为附件发送**（`gonpu-debug-<短sha>.apk`，附简短 caption）。附件为单次上传并带
+   超时/低速保护，失败只记 warning 不影响构建（文本里始终带 Artifacts 提示）。
 
 ### Telegram 构建通知
 
@@ -85,12 +86,17 @@ CI（[android.yml](.github/workflows/android.yml)）在每次 push / PR 时执�
 | `TELEGRAM_CHAT_ID` | 是 | 目标会话 id：私聊找 [@userinfobot](https://t.me/userinfobot)，群组填负数 id（或 `-100...` 超级群） |
 | `TELEGRAM_MESSAGE_THREAD_ID` | 否 | 发到论坛群某个话题（topic）时填该话题 id |
 
-推送内容：
+推送内容（两步，避免大文件上传拖住整个 job）：
 
-- 标题：`✅ 7878gyc/gonpu · 构建成功`（带仓库名，便于一个群接多个仓库的 CI）
-- 正文：仓库、分支、提交链接与说明、触发事件/人、产物文件名、运行链接
-- 附件：构建成功时发送 `gonpu-debug-<短sha>.apk`（Telegram Bot API 单文件上限 50 MB；APK 约 27 MB）。
-  若 `sendDocument` 失败（如超限）会自动退回纯文本通知并在日志里记 warning。
+1. **文本消息**（`sendMessage`，小请求，通常 1 秒内到达）
+   - 标题：`✅ 7878gyc/gonpu · 构建成功`（带仓库名，便于一个群接多个仓库的 CI）
+   - 正文：仓库、分支、提交链接与说明、触发事件/人、APK 文件名与大小、运行链接
+   - 若构建失败：`❌ 7878gyc/gonpu · 构建失败`，不含附件
+2. **APK 附件**（`sendDocument`，仅在构建成功且有 APK 时）
+   - 文件名 `gonpu-debug-<短sha>.apk`（约 13 MB；Bot API 上限 50 MB），caption 带仓库名/分支/提交
+   - 单次尝试：`--connect-timeout 15 --max-time 300 --speed-limit 2048/speed-time 60`
+     （流式上传太慢或卡死会尽早失败，不重试；失败记 warning，APK 仍可在 Actions Artifacts 下载）
+   - GitHub runner 到 Telegram 的大文件上传可能较慢；本地/一般网络下 13 MB 远小于 300s 预算。
 
 命令行配置（也可在网页上配置）：
 
