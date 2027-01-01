@@ -347,6 +347,30 @@ class DebugViewModel(app: Application) : AndroidViewModel(app) {
         return f
     }
 
+    /**
+     * 引擎确保 ADSP_LIBRARY_PATH 的候选顺序（snpebackend.cpp ensureAdspLibraryPath）：
+     *   1) <模型目录>/hexagon   2) <模型目录的上级>/hexagon   3) libSNPE.so 所在目录/hexagon
+     * 其中 3) 依赖 dlsym(RTLD_DEFAULT) 找 libSNPE 符号，但 libSNPE 是 RTLD_LOCAL dlopen 的，
+     * 这条不生效；所以 App 必须把 skel 放到模型目录下的 hexagon/（候选 1）。
+     * 这里在启动前把 runtimes/hexagon 的内容同步一份到模型目录/hexagon。
+     */
+    private fun stageHexagonForModel(modelDir: File) {
+        val src = File(runtimesDir(), "hexagon")
+        val files = src.listFiles() ?: return
+        if (files.isEmpty()) return
+        try {
+            val dst = File(modelDir, "hexagon").apply { mkdirs() }
+            for (f in files) {
+                if (!f.isFile) continue
+                val target = File(dst, f.name)
+                if (!target.isFile || target.length() != f.length()) {
+                    f.copyTo(target, overwrite = true)
+                }
+            }
+        } catch (_: Exception) {
+        }
+    }
+
     private fun buildSpec(): EngineLaunchSpec {
         val app = getApplication<Application>()
         val ui = _ui.value
@@ -355,6 +379,7 @@ class DebugViewModel(app: Application) : AndroidViewModel(app) {
         val cfg = File(app.filesDir, "engine/gtp.cfg")
         val logDir = File(app.filesDir, "logs/engine")
         logDir.mkdirs()
+        stageHexagonForModel(modelDir)
 
         ConfigWriter.write(
             EngineSettings(
@@ -480,16 +505,21 @@ class DebugViewModel(app: Application) : AndroidViewModel(app) {
             for (uri in uris) {
                 val name = queryDisplayName(a, uri) ?: continue
                 val lower = name.lowercase()
+                val isHexagonFile = (lower.startsWith("libsnpehtpv") && lower.endsWith("skel.so")) || lower.endsWith(".cat")
                 val dest = when {
                     lower.startsWith("libcdsprpc") -> File(libDir, name)
-                    lower.startsWith("libsnpehtpv") && lower.endsWith("skel.so") -> File(hex, name)
-                    lower.endsWith(".cat") -> File(hex, name)
+                    isHexagonFile -> File(hex, name)
                     else -> File(rt, name)
                 }
                 try {
                     dest.parentFile?.mkdirs()
                     val input = a.contentResolver.openInputStream(uri) ?: continue
                     input.use { i -> dest.outputStream().use { o -> i.copyTo(o) } }
+                    if (isHexagonFile) {
+                        // 同时放一份到模型目录/hexagon（引擎 ADSP_LIBRARY_PATH 的首选候选）
+                        val modelHex = File(File(a.filesDir, "models"), "hexagon").apply { mkdirs() }
+                        dest.copyTo(File(modelHex, name), overwrite = true)
+                    }
                     placed.add(name)
                 } catch (e: Exception) {
                     appendGtp("运行库导入失败 $name: ${e.message}")
@@ -615,9 +645,9 @@ class DebugViewModel(app: Application) : AndroidViewModel(app) {
         for (c in EnvProbe.probeLibraries(htpVersion, appDirs)) {
             sb.appendLine("  - ${c.name}: " + (if (c.present) "存在 ${c.foundPath}" else "缺失"))
         }
-        val recentLogs = facade?.logs?.takeLast(60).orEmpty()
+        val recentLogs = facade?.logs?.takeLast(200).orEmpty()
         sb.appendLine("最近引擎日志（${recentLogs.size} 条）:")
-        recentLogs.forEach { sb.appendLine("  " + it.text.take(300)) }
+        recentLogs.forEach { sb.appendLine("  ${it.source}/${it.level} " + it.text.take(600)) }
         sb.appendLine("最近 GTP 记录:")
         ui.gtpLog.forEach { sb.appendLine("  $it") }
         ui.lastCrash?.let {
