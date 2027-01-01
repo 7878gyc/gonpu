@@ -57,7 +57,18 @@ M0 已按技术方案 §3 落地核心接口（`EngineFacade` / `GtpSession` / `
    - App 启动时会自动扫描这两个目录下的 `*.bin.gz`。
 3. 打开 GoNPU → 调试页：顶部显示状态 / PID / SoC·HTP；模型卡会实时做包校验（后端、存根/真权重、
    是否可运行、是否需要 `gtpForceMaxNNSize` / `humanSLProfile`）。
-4. **崩溃自动记录**：应用闪退会把堆栈写入 `files/logs/last_crash.txt`，下次打开调试页顶部直接显示
+4. **运行库（重要）**：部分新机型（如 OnePlus 11 / Android 17）没有预装 `libSNPE.so` 与 SNPE skel
+   （只有 QNN 那套），走 DLC 路线会报 `SNPE dlopen(libSNPE.so): not found`。处理：
+   - PC 上解压 [`runtime.7z`](https://github.com/Fly143/katago-npu-android/releases/download/0.2.1/runtime.7z)，取：
+     `runtime/lib/arm64-v8a/` 下 `libSNPE.so`、`libSnpeHtpV73Stub.so`（换成你机型 HTP 版本）、`libc++_shared.so`；
+     `runtime/hexagon/v73/` 下 `libSnpeHtpV73Skel.so`、`libsnpehtpv73.cat`。
+   - 传到手机（如 `/sdcard/Download/`），调试页点「导入运行库(.so/.cat，可多选)」一次全选；
+     App 自动归位到 `files/runtimes/`、`files/runtimes/hexagon/`，并从 `/vendor/lib64` 复制
+     `libcdsprpc.so` 到 `files/lib/`。状态行变「运行库: 就绪（SNPE + HTP v73 skel）」即可启动。
+   - 为什么不做应用内解压：`runtime.7z` 使用了 7z 的 ARM64 BCJ 过滤器（0x0A），commons-compress
+     等纯 Java 解码器不支持；M0 先用「PC 解压 + SAF 导入」。TFLite/QNN 路线的
+     `libtensorflowlite.so` / `libQnnTFLiteDelegate.so` 也可用同一入口一起导入。
+5. **崩溃自动记录**：应用闪退会把堆栈写入 `files/logs/last_crash.txt`，下次打开调试页顶部直接显示
    「上次崩溃记录」，可一键复制发给开发者。
 4. 点「启动」：首次加载 NPU 模型可能 1–2 分钟，页面会显示已等待秒数与提示；成功后状态变 Ready。
 5. 按钮依次可验证：`name/version`、`新局(19)`、`落子 B D4`、`撤销`、`开始分析`/`停止分析`、

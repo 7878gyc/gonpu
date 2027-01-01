@@ -37,7 +37,27 @@ class EngineProcess(
     private var exitCode: Int? = null
 
     override val pid: Long
-        get() = process?.pid() ?: -1L
+        get() = process?.let { pidOf(it) } ?: -1L
+
+    /**
+     * 取子进程 pid。Android 的 java.lang.Process 没有 Java 9 的 pid() 方法
+     * （直接调用会 NoSuchMethodError，且 Error 不受 catch(Exception) 保护），
+     * 这里改用反射尝试；取不到返回 -1（UI 显示「—」，不影响功能）。
+     */
+    private fun pidOf(p: Process): Long {
+        try {
+            val m = p.javaClass.getMethod("pid")
+            (m.invoke(p) as? Number)?.let { return it.toLong() }
+        } catch (_: Throwable) {
+        }
+        try {
+            val f = p.javaClass.getDeclaredField("pid")
+            f.isAccessible = true
+            (f.get(p) as? Number)?.let { return it.toLong() }
+        } catch (_: Throwable) {
+        }
+        return -1L
+    }
 
     override val isAlive: Boolean
         get() = process?.let { runCatching { it.isAlive }.getOrDefault(false) } ?: false

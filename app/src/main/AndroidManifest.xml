@@ -1,6 +1,9 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
 
+    <!-- 应用内下载模型 / runtime.7z 运行库 -->
+    <uses-permission android:name="android.permission.INTERNET" />
+
     <!-- 仅 Android 10–12 用于读取 /sdcard 上的模型（13+ 走 SAF 选择，无需此权限） -->
     <uses-permission
         android:name="android.permission.READ_EXTERNAL_STORAGE"

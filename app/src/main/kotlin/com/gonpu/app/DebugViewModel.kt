@@ -17,6 +17,7 @@ import com.gonpu.engine.config.EngineSettings
 import com.gonpu.engine.config.Timeouts
 import com.gonpu.engine.env.EnvProbe
 import com.gonpu.engine.env.SocMapper
+import com.gonpu.engine.failure.FailureClassifier
 import com.gonpu.engine.gtp.GtpOutcome
 import com.gonpu.engine.gtp.StreamEnd
 import com.gonpu.engine.model.ModelValidator
@@ -56,6 +57,9 @@ data class DebugUiState(
     val lastTerminal: String = "",
     val lastCrash: String? = null,
     val storageHint: String = "",
+    val runtimeStatus: String = "",
+    val runtimeBusy: Boolean = false,
+    val failureHint: String = "",
     val diagnostics: String? = null,
 )
 
@@ -94,6 +98,7 @@ class DebugViewModel(app: Application) : AndroidViewModel(app) {
         autoDetectModel()
         readLastCrash()
         refreshModelSummary()
+        refreshRuntimeStatus()
         startTicker()
     }
 
@@ -132,6 +137,7 @@ class DebugViewModel(app: Application) : AndroidViewModel(app) {
         }
         viewModelScope.launch(Dispatchers.IO) {
             try {
+                stageFastRpcIfNeeded()
                 val f = ensureFacade()
                 val spec = buildSpec()
                 val ok = f.start(spec)
@@ -316,8 +322,16 @@ class DebugViewModel(app: Application) : AndroidViewModel(app) {
             if (st is EngineState.Launching && st.attempt > 1) {
                 warmStartAtMs = SystemClock.elapsedRealtime()
             }
-            if (st is EngineState.Failed) appendGtp("状态 → Failed(${st.kind}: ${st.detail})")
-            _ui.update { it.copy(state = st, pid = f.pid) }
+            var hint = ""
+            if (st is EngineState.Failed) {
+                appendGtp("状态 → Failed(${st.kind}: ${st.detail})")
+                val tail = f.logs.takeLast(80).map { it.text }
+                hint = FailureClassifier.classify(tail).hint
+                if (hint.contains("运行库")) {
+                    hint += "（本机检测：${missingRuntimeSummary()}）"
+                }
+            }
+            _ui.update { it.copy(state = st, pid = f.pid, failureHint = hint) }
             refreshLogs()
         }
         f.onStderr = { refreshLogs() }
@@ -353,11 +367,26 @@ class DebugViewModel(app: Application) : AndroidViewModel(app) {
 
         val nativeLib = app.applicationInfo.nativeLibraryDir
         val runtimes = File(app.filesDir, "runtimes")
-        val adsp = listOf(
-            nativeLib,
-            File(modelDir, "hexagon").absolutePath,
+        val libDir = File(app.filesDir, "lib")
+
+        // 引擎 snpeapi.cpp：先 dlopen 裸名，再按 LD_LIBRARY_PATH 各段拼绝对路径 dlopen；
+        // litertbackend.cpp 也会读 LD_LIBRARY_PATH。runtimes 放最前（我们的 libSNPE.so 等），
+        // 后面跟 vendor/system 目录，保证依赖库（libc++ 等）可被 linker 找到。
+        val ldLibraryPath = listOf(
             runtimes.absolutePath,
             File(runtimes, "hexagon").absolutePath,
+            libDir.absolutePath,
+            "/vendor/lib64",
+            "/system/vendor/lib64",
+            "/system/lib64",
+        ).joinToString(":")
+
+        // 引擎会按 cwd/模型目录推导 hexagon 并覆盖本变量；这里给的是兜底顺序
+        val adsp = listOf(
+            File(modelDir, "hexagon").absolutePath,
+            File(runtimes, "hexagon").absolutePath,
+            runtimes.absolutePath,
+            nativeLib,
             File(app.filesDir, "app/hexagon").absolutePath,
             "/system/lib/rfsa/adsp",
             "/system/vendor/lib/rfsa/adsp",
@@ -369,8 +398,108 @@ class DebugViewModel(app: Application) : AndroidViewModel(app) {
             modelPath = model.absolutePath,
             configPath = cfg.absolutePath,
             workDir = modelDir.absolutePath,
-            env = mapOf("ADSP_LIBRARY_PATH" to adsp),
+            env = mapOf(
+                "ADSP_LIBRARY_PATH" to adsp,
+                "LD_LIBRARY_PATH" to ldLibraryPath,
+            ),
         )
+    }
+
+    // ------------------------------------------------------------ 运行库（runtime.7z）
+
+    private fun runtimesDir(): File = File(getApplication<Application>().filesDir, "runtimes")
+
+    /** 本机运行库就绪检查（只查我们关心的文件）。 */
+    private fun missingRuntimeFiles(): List<String> {
+        val app = getApplication<Application>()
+        val rt = runtimesDir()
+        val htp = htpVersion ?: 73
+        val required = listOf(
+            File(rt, "libSNPE.so"),
+            File(rt, "libSnpeHtpV${htp}Stub.so"),
+            File(rt, "hexagon/libSnpeHtpV${htp}Skel.so"),
+            File(app.filesDir, "lib/libcdsprpc.so"),
+        )
+        return required.filter { !it.isFile }.map { it.name }
+    }
+
+    private fun missingRuntimeSummary(): String {
+        val missing = missingRuntimeFiles()
+        return if (missing.isEmpty()) "运行库文件齐全" else "缺 ${missing.joinToString()}"
+    }
+
+    /**
+     * 引擎的 snpeEnsureFastrpcLoaded() 会从 /data/data/<pkg>/files/lib/libcdsprpc.so 预加载
+     * FastRPC 客户端（vendor 里的绝对路径对 app namespace 不可见，数据目录里的副本可以）。
+     * 设备 /vendor/lib64/libcdsprpc.so 可读时自动复制一份；已有则跳过。
+     */
+    private fun stageFastRpcIfNeeded() {
+        val app = getApplication<Application>()
+        val dest = File(app.filesDir, "lib/libcdsprpc.so")
+        if (dest.isFile && dest.length() > 100_000L) return
+        val src = listOf(
+            "/vendor/lib64/libcdsprpc.so",
+            "/system/vendor/lib64/libcdsprpc.so",
+            "/vendor/lib/libcdsprpc.so",
+        ).map { File(it) }.firstOrNull { it.isFile && it.canRead() } ?: return
+        try {
+            dest.parentFile?.mkdirs()
+            src.inputStream().use { i -> dest.outputStream().use { o -> i.copyTo(o) } }
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun refreshRuntimeStatus() {
+        val missing = missingRuntimeFiles()
+        val text = if (missing.isEmpty()) {
+            "运行库: 就绪（SNPE + HTP v${htpVersion ?: "?"} skel）"
+        } else {
+            "运行库: 未就绪（缺 ${missing.joinToString()}）— 把 runtime.7z 解压后点「导入运行库」"
+        }
+        _ui.update { it.copy(runtimeStatus = text) }
+    }
+
+    /**
+     * 导入运行库文件（SAF 多选 .so/.cat）：把 PC 上解压出的 runtime.7z 里的文件选进来，
+     * 按名字自动放到：
+     *   - runtimes/             libSNPE.so、libc++_shared.so、libSnpeHtpV<NN>Stub.so、libtensorflowlite.so …
+     *   - runtimes/hexagon/     libSnpeHtpV<NN>Skel.so、libsnpehtpv<NN>.cat
+     *   - lib/                  libcdsprpc.so（引擎的 FastRPC 预加载位置）
+     *
+     * 说明：runtime.7z 用了 7z 的 ARM64 BCJ 过滤器（0x0A），commons-compress 等纯 Java 解码器
+     * 不支持，所以 M0 调试页不做应用内 7z 解压；在 PC 解压后导入即可。
+     */
+    fun importRuntime(uris: List<Uri>) {
+        if (uris.isEmpty()) return
+        val a = getApplication<Application>()
+        val rt = runtimesDir()
+        val hex = File(rt, "hexagon")
+        val libDir = File(a.filesDir, "lib")
+        viewModelScope.launch(Dispatchers.IO) {
+            val placed = mutableListOf<String>()
+            for (uri in uris) {
+                val name = queryDisplayName(a, uri) ?: continue
+                val lower = name.lowercase()
+                val dest = when {
+                    lower.startsWith("libcdsprpc") -> File(libDir, name)
+                    lower.startsWith("libsnpehtpv") && lower.endsWith("skel.so") -> File(hex, name)
+                    lower.endsWith(".cat") -> File(hex, name)
+                    else -> File(rt, name)
+                }
+                try {
+                    dest.parentFile?.mkdirs()
+                    val input = a.contentResolver.openInputStream(uri) ?: continue
+                    input.use { i -> dest.outputStream().use { o -> i.copyTo(o) } }
+                    placed.add(name)
+                } catch (e: Exception) {
+                    appendGtp("运行库导入失败 $name: ${e.message}")
+                }
+            }
+            stageFastRpcIfNeeded()
+            appendGtp("运行库导入 ${placed.size} 个: ${placed.joinToString()}")
+            refreshRuntimeStatus()
+            appendGtp("运行库状态: ${_ui.value.runtimeStatus}")
+        }
     }
 
     private fun runSequence(cmds: List<String>) {
@@ -474,6 +603,8 @@ class DebugViewModel(app: Application) : AndroidViewModel(app) {
         sb.appendLine("模型判定: ${ui.modelSummary}")
         sb.appendLine("配置到引擎的选项: forceMaxNNSize=${ui.forceMaxNn} humanProfile=${ui.humanProfile.ifBlank { "-" }} fastTimeouts=${ui.fastTimeouts}")
         sb.appendLine("分析: frames=${ui.analyzeFrames} lastEnd=${ui.lastAnalyzeEnd} terminal=${ui.lastTerminal}")
+        sb.appendLine("运行库状态: ${ui.runtimeStatus} · ${missingRuntimeSummary()}")
+        sb.appendLine("失败提示: ${ui.failureHint.ifEmpty { "-" }}")
         sb.appendLine("最近 GTP 响应:")
         sb.appendLine(ui.lastGtpResponse.take(600).prependIndent("  "))
         sb.appendLine("运行库探测:")

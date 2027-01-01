@@ -72,6 +72,11 @@ fun DebugScreen(vm: DebugViewModel) {
         ActivityResultContracts.OpenMultipleDocuments(),
     ) { uris -> vm.importModel(uris) }
 
+    // SAF 导入运行库文件（从 PC 解压的 runtime.7z 里多选 .so / .cat）
+    val runtimeLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.OpenMultipleDocuments(),
+    ) { uris -> vm.importRuntime(uris) }
+
     // 旧系统（Android 10–12）若模型放在 /sdcard 自由目录，需要存储权限；13+ 用 SAF 即可
     var storageMsg by remember { mutableStateOf("") }
     val permissionLauncher = rememberLauncherForActivityResult(
@@ -139,7 +144,7 @@ fun DebugScreen(vm: DebugViewModel) {
             Spacer(Modifier.height(8.dp))
         }
 
-        ModelCard(ui, vm, onPickFiles = { importLauncher.launch(arrayOf("*/*")) }, onAskStorage = askStorage)
+        ModelCard(ui, vm, onPickFiles = { importLauncher.launch(arrayOf("*/*")) }, onAskStorage = askStorage, onImportRuntime = { runtimeLauncher.launch(arrayOf("*/*")) })
         Spacer(Modifier.height(8.dp))
 
         ActionsCard(ui, vm, command, { command = it }, { vm.sendCommand(command); command = "" })
@@ -219,6 +224,13 @@ private fun StatusCard(ui: DebugUiState) {
                     color = MaterialTheme.colorScheme.error,
                     fontSize = 12.sp,
                 )
+                if (ui.failureHint.isNotEmpty()) {
+                    Text(
+                        "提示: ${ui.failureHint}",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.tertiary,
+                    )
+                }
                 Text(
                     "排查：看下方引擎日志，或点「导出诊断」生成报告。",
                     style = MaterialTheme.typography.bodySmall,
@@ -236,6 +248,7 @@ private fun ModelCard(
     vm: DebugViewModel,
     onPickFiles: () -> Unit,
     onAskStorage: () -> Unit,
+    onImportRuntime: () -> Unit,
 ) {
     Card(Modifier.fillMaxWidth()) {
         Column(Modifier.padding(12.dp)) {
@@ -256,6 +269,20 @@ private fun ModelCard(
             if (ui.storageHint.isNotEmpty()) {
                 Text(ui.storageHint, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.secondary)
             }
+            Spacer(Modifier.height(4.dp))
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                OutlinedButton(
+                    onClick = onImportRuntime,
+                    modifier = Modifier.weight(1f),
+                    contentPadding = PaddingValues(horizontal = 4.dp, vertical = 4.dp),
+                ) { Text("导入运行库(.so/.cat，可多选)", fontSize = 11.sp, maxLines = 1, softWrap = false) }
+            }
+            Text(
+                ui.runtimeStatus.ifEmpty { "运行库状态未知" },
+                style = MaterialTheme.typography.bodySmall,
+                color = if (ui.runtimeStatus.startsWith("运行库: 就绪"))
+                    MaterialTheme.colorScheme.secondary else MaterialTheme.colorScheme.tertiary,
+            )
             Spacer(Modifier.height(6.dp))
             OutlinedTextField(
                 value = ui.modelPath,
