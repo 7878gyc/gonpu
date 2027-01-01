@@ -220,6 +220,30 @@ class EngineFacadeTest {
         assertTrue(facade.state is EngineState.Ready)
     }
 
+    // ------------------------------------------------------------ 回调异常兜底
+
+    @Test
+    fun analyzeCallbackExceptionDoesNotKillStream() {
+        val (facade, eps) = buildFacade()
+        assertTrue(facade.start(spec))
+        val ep = eps[0]
+        ep.onCommand = { cmd, e ->
+            if (cmd.startsWith("kata-analyze")) {
+                e.emit("=")
+                e.emitLine("rootInfo visits 5 winrate 0.5")
+            }
+        }
+        facade.onAnalyze = { throw RuntimeException("ui exploded") }
+
+        assertTrue(facade.startAnalyze('B', 100))
+        // 即使 UI 回调抛异常，读线程仍继续消费并正常结束流
+        ep.emitLine("info move E4 visits 3 winrate 0.6")
+        ep.onBlank = { it.emitBlank() }
+        val result = facade.cancelActive(300)
+        assertTrue(result is CancelResult.Ended)
+        assertTrue(facade.state is EngineState.Ready)
+    }
+
     // ------------------------------------------------------------ 崩溃恢复
 
     @Test

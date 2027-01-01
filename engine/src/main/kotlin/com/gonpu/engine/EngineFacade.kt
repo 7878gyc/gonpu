@@ -134,8 +134,14 @@ class EngineFacade(
             return false
         }
         ep.setStderrListener { line ->
-            logRing.add(LogSource.ENGINE_STDERR, LogRing.classifyLevel(line), line)
-            onStderr?.invoke(line)
+            try {
+                logRing.add(LogSource.ENGINE_STDERR, LogRing.classifyLevel(line), line)
+                runCatching { onStderr?.invoke(line) }.onFailure {
+                    logRing.add(LogSource.APP, LogLevel.WARN, "onStderr callback failed: ${it.message}")
+                }
+            } catch (_: Throwable) {
+                // 消费者异常不能中断 stderr 读取
+            }
         }
 
         val sess = GtpSession(
@@ -286,7 +292,9 @@ class EngineFacade(
             onEnd = { end ->
                 lock.withLock { analyzeHandle = null }
                 finishStreamState()
-                onAnalyzeEnd?.invoke(end)
+                runCatching { onAnalyzeEnd?.invoke(end) }.onFailure {
+                    logRing.add(LogSource.APP, LogLevel.WARN, "onAnalyzeEnd callback failed: ${it.message}")
+                }
             },
         ) ?: return false
         if (handle.isActive) {
@@ -322,7 +330,9 @@ class EngineFacade(
             onEnd = { end ->
                 lock.withLock { searchHandle = null }
                 finishStreamState()
-                onEnd(end)
+                runCatching { onEnd(end) }.onFailure {
+                    logRing.add(LogSource.APP, LogLevel.WARN, "search onEnd callback failed: ${it.message}")
+                }
             },
         ) ?: return false
         if (handle.isActive) {
@@ -351,9 +361,22 @@ class EngineFacade(
     }
 
     private fun handleAnalyzeLine(line: String) {
-        val delta = AnalyzeParser.parse(line) ?: return
-        val snapshot = analyzeState.apply(delta)
-        onAnalyze?.invoke(snapshot)
+        // 解析/累积/回调任何一步异常都不能杀死读线程，否则流会卡死
+        val delta = try {
+            AnalyzeParser.parse(line)
+        } catch (t: Throwable) {
+            logRing.add(LogSource.APP, LogLevel.WARN, "analyze parse failed: ${t.message}")
+            null
+        } ?: return
+        val snapshot = try {
+            analyzeState.apply(delta)
+        } catch (t: Throwable) {
+            logRing.add(LogSource.APP, LogLevel.WARN, "analyze apply failed: ${t.message}")
+            null
+        } ?: return
+        runCatching { onAnalyze?.invoke(snapshot) }.onFailure {
+            logRing.add(LogSource.APP, LogLevel.WARN, "onAnalyze callback failed: ${it.message}")
+        }
     }
 
     private fun finishStreamState() {
@@ -372,7 +395,9 @@ class EngineFacade(
 
     private fun publishState(newState: EngineState) {
         logRing.add(LogSource.APP, LogLevel.INFO, "state: $newState")
-        onState?.invoke(newState)
+        runCatching { onState?.invoke(newState) }.onFailure {
+            logRing.add(LogSource.APP, LogLevel.ERROR, "onState callback failed: ${it.message}")
+        }
     }
 
     companion object {

@@ -91,7 +91,15 @@ class EngineProcess(
                 while (true) {
                     val raw = reader.readLine() ?: break
                     val line = if (raw.length > MAX_LINE_LENGTH) raw.substring(0, MAX_LINE_LENGTH) else raw
-                    stdoutHandler?.invoke(line)
+                    val handler = stdoutHandler
+                    if (handler != null) {
+                        try {
+                            handler(line)
+                        } catch (t: Throwable) {
+                            // 回调异常不能杀死读线程（否则 stdout 无人消费，引擎会被管道写满卡死）
+                            runCatching { System.err.println("[GoNPU] stdout handler error: $t") }
+                        }
+                    }
                 }
             }
         } catch (_: Exception) {

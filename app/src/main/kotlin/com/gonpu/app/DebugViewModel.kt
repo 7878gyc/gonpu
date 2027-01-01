@@ -1,8 +1,10 @@
 package com.gonpu.app
 
 import android.app.Application
+import android.net.Uri
 import android.os.Build
 import android.os.SystemClock
+import android.provider.OpenableColumns
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.gonpu.engine.EngineFacade
@@ -52,6 +54,8 @@ data class DebugUiState(
     val analyze: AnalyzeSnapshot? = null,
     val lastAnalyzeEnd: String = "",
     val lastTerminal: String = "",
+    val lastCrash: String? = null,
+    val storageHint: String = "",
     val diagnostics: String? = null,
 )
 
@@ -87,6 +91,8 @@ class DebugViewModel(app: Application) : AndroidViewModel(app) {
             socSummary = "${hardware.ifBlank { "SoC 未知" }} · " +
                 (htpVersion?.let { "HTP v$it" } ?: "HTP 未知"),
         )
+        autoDetectModel()
+        readLastCrash()
         refreshModelSummary()
         startTicker()
     }
@@ -105,6 +111,8 @@ class DebugViewModel(app: Application) : AndroidViewModel(app) {
     fun onFastTimeoutsChange(value: Boolean) = _ui.update { it.copy(fastTimeouts = value) }
 
     fun dismissDiagnostics() = _ui.update { it.copy(diagnostics = null) }
+
+    fun onStorageHint(value: String) = _ui.update { it.copy(storageHint = value) }
 
     // ------------------------------------------------------------ 生命周期动作
 
@@ -214,6 +222,80 @@ class DebugViewModel(app: Application) : AndroidViewModel(app) {
             val r = f.cancelActive(600)
             appendGtp("取消流 ⇒ $r")
         }
+    }
+
+    // ------------------------------------------------------------ 模型导入与崩溃记录
+
+    /**
+     * SAF 导入模型：可一次多选（.bin.gz + 同名 .dlc/.tflite），复制到私有 filesDir/models/。
+     * 无需任何存储权限；导入后自动把模型路径指向所选的 .bin.gz。
+     */
+    fun importModel(uris: List<Uri>) {
+        if (uris.isEmpty()) return
+        val a = getApplication<Application>()
+        val dir = File(a.filesDir, "models").apply { mkdirs() }
+        viewModelScope.launch(Dispatchers.IO) {
+            var binGz: File? = null
+            val copied = mutableListOf<String>()
+            for (uri in uris) {
+                val name = queryDisplayName(a, uri) ?: "import-${System.currentTimeMillis()}.bin"
+                val target = File(dir, name)
+                try {
+                    val input = a.contentResolver.openInputStream(uri)
+                    if (input == null) {
+                        appendGtp("无法打开：$name")
+                        continue
+                    }
+                    input.use { ins -> target.outputStream().use { outs -> ins.copyTo(outs) } }
+                    copied.add("${name}(${formatBytes(target.length())})")
+                    if (name.endsWith(".bin.gz")) binGz = target
+                } catch (e: Exception) {
+                    appendGtp("导入失败 $name: ${e.message}")
+                }
+            }
+            appendGtp("导入完成(${copied.size} 个文件): ${copied.joinToString()}")
+            val picked = binGz
+            if (picked != null) {
+                _ui.update { it.copy(modelPath = picked.absolutePath, storageHint = "已导入 ${copied.size} 个文件到 ${dir.absolutePath}") }
+                refreshModelSummary()
+            } else {
+                _ui.update { it.copy(storageHint = "已复制 ${copied.size} 个文件，但没选到 .bin.gz 存根：请连同名存根与加速文件一起选择") }
+            }
+        }
+    }
+
+    private fun queryDisplayName(a: Application, uri: Uri): String? = runCatching {
+        a.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
+            if (c.moveToFirst()) c.getString(0) else null
+        }
+    }.getOrNull()
+
+    /** 启动时在已知的两个模型目录里自动发现 *.bin.gz，免去手动填路径。 */
+    private fun autoDetectModel() {
+        val a = getApplication<Application>()
+        val dirs = listOfNotNull(
+            a.getExternalFilesDir(null)?.let { File(it, "models") },
+            File(a.filesDir, "models"),
+        )
+        val found = dirs.asSequence()
+            .flatMap { d -> d.listFiles { f -> f.isFile && f.name.endsWith(".bin.gz") }?.asSequence() ?: emptySequence() }
+            .firstOrNull()
+        if (found != null) {
+            _ui.update { it.copy(modelPath = found.absolutePath) }
+        }
+    }
+
+    private fun readLastCrash() {
+        val text = GoNpuApp.lastCrash(getApplication<Application>().filesDir)
+        if (!text.isNullOrBlank()) {
+            _ui.update { it.copy(lastCrash = text) }
+        }
+    }
+
+    fun clearLastCrash() {
+        val a = getApplication<Application>()
+        File(File(a.filesDir, "logs"), GoNpuApp.LAST_CRASH_FILE).delete()
+        _ui.update { it.copy(lastCrash = null) }
     }
 
     // ------------------------------------------------------------ 内部实现
@@ -407,6 +489,10 @@ class DebugViewModel(app: Application) : AndroidViewModel(app) {
         recentLogs.forEach { sb.appendLine("  " + it.text.take(300)) }
         sb.appendLine("最近 GTP 记录:")
         ui.gtpLog.forEach { sb.appendLine("  $it") }
+        ui.lastCrash?.let {
+            sb.appendLine("上次崩溃记录（截断）:")
+            sb.appendLine(it.take(3000).prependIndent("  "))
+        }
         _ui.update { it.copy(diagnostics = sb.toString()) }
     }
 

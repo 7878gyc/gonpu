@@ -1,5 +1,11 @@
 package com.gonpu.app
 
+import android.Manifest
+import android.content.pm.PackageManager
+import android.os.Build
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -20,6 +26,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.LocalTextStyle
@@ -39,6 +46,8 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.platform.LocalContext
+import androidx.core.content.ContextCompat
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
@@ -56,6 +65,37 @@ fun DebugScreen(vm: DebugViewModel) {
     val ui by vm.ui.collectAsState()
     var command by remember { mutableStateOf("") }
     val clipboard = LocalClipboardManager.current
+    val context = LocalContext.current
+
+    // SAF 导入模型（无需存储权限，任何目录都能选；选完复制进私有目录）
+    val importLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.OpenMultipleDocuments(),
+    ) { uris -> vm.importModel(uris) }
+
+    // 旧系统（Android 10–12）若模型放在 /sdcard 自由目录，需要存储权限；13+ 用 SAF 即可
+    var storageMsg by remember { mutableStateOf("") }
+    val permissionLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestPermission(),
+    ) { granted ->
+        storageMsg = if (granted) "已授予存储权限" else "未授予；请改用「选择模型文件」从任意目录导入"
+        vm.onStorageHint(storageMsg)
+    }
+    val askStorage: () -> Unit = {
+        if (Build.VERSION.SDK_INT <= 32) {
+            val granted = ContextCompat.checkSelfPermission(
+                context, Manifest.permission.READ_EXTERNAL_STORAGE,
+            ) == PackageManager.PERMISSION_GRANTED
+            if (granted) {
+                storageMsg = "已拥有存储权限"
+                vm.onStorageHint(storageMsg)
+            } else {
+                permissionLauncher.launch(Manifest.permission.READ_EXTERNAL_STORAGE)
+            }
+        } else {
+            storageMsg = "Android 13+ 使用「选择模型文件」即可，无需存储权限"
+            vm.onStorageHint(storageMsg)
+        }
+    }
 
     Column(
         Modifier
@@ -75,7 +115,31 @@ fun DebugScreen(vm: DebugViewModel) {
         StatusCard(ui)
         Spacer(Modifier.height(8.dp))
 
-        ModelCard(ui, vm)
+        ui.lastCrash?.let { crash ->
+            Card(
+                Modifier.fillMaxWidth(),
+                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.errorContainer),
+            ) {
+                Column(Modifier.padding(12.dp)) {
+                    Text("上次崩溃记录（应用闪退时自动保存）", fontWeight = FontWeight.SemiBold, fontSize = 13.sp)
+                    Spacer(Modifier.height(4.dp))
+                    SelectionContainer {
+                        Text(
+                            crash.take(2500) + if (crash.length > 2500) "\n…（完整内容在 files/logs/last_crash.txt）" else "",
+                            fontFamily = FontFamily.Monospace,
+                            fontSize = 10.sp,
+                        )
+                    }
+                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        TextButton(onClick = { clipboard.setText(AnnotatedString(crash)) }) { Text("复制", fontSize = 12.sp) }
+                        TextButton(onClick = vm::clearLastCrash) { Text("清除", fontSize = 12.sp) }
+                    }
+                }
+            }
+            Spacer(Modifier.height(8.dp))
+        }
+
+        ModelCard(ui, vm, onPickFiles = { importLauncher.launch(arrayOf("*/*")) }, onAskStorage = askStorage)
         Spacer(Modifier.height(8.dp))
 
         ActionsCard(ui, vm, command, { command = it }, { vm.sendCommand(command); command = "" })
@@ -167,10 +231,31 @@ private fun StatusCard(ui: DebugUiState) {
 // -------------------------------------------------------------------- 模型与参数
 
 @Composable
-private fun ModelCard(ui: DebugUiState, vm: DebugViewModel) {
+private fun ModelCard(
+    ui: DebugUiState,
+    vm: DebugViewModel,
+    onPickFiles: () -> Unit,
+    onAskStorage: () -> Unit,
+) {
     Card(Modifier.fillMaxWidth()) {
         Column(Modifier.padding(12.dp)) {
             Text("模型与参数", fontWeight = FontWeight.SemiBold, fontSize = 13.sp)
+            Spacer(Modifier.height(4.dp))
+            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                OutlinedButton(
+                    onClick = onPickFiles,
+                    modifier = Modifier.weight(1f),
+                    contentPadding = PaddingValues(horizontal = 4.dp, vertical = 4.dp),
+                ) { Text("选择模型文件(可多选)", fontSize = 11.sp, maxLines = 1, softWrap = false) }
+                OutlinedButton(
+                    onClick = onAskStorage,
+                    modifier = Modifier.weight(1f),
+                    contentPadding = PaddingValues(horizontal = 4.dp, vertical = 4.dp),
+                ) { Text("申请存储权限", fontSize = 11.sp, maxLines = 1, softWrap = false) }
+            }
+            if (ui.storageHint.isNotEmpty()) {
+                Text(ui.storageHint, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.secondary)
+            }
             Spacer(Modifier.height(6.dp))
             OutlinedTextField(
                 value = ui.modelPath,

@@ -45,14 +45,20 @@ M0 已按技术方案 §3 落地核心接口（`EngineFacade` / `GtpSession` / `
 ### M0 调试页怎么用
 
 1. 安装 debug APK（CI 产物，或 `./gradlew :app:assembleDebug`）。
-2. 把模型放到 App 的外部私有目录（默认路径）：
-   ```bash
-   # 以 b18 DLC 为例：存根 + 同名加速文件
-   adb push kata1-b18c384nbt-*.bin.gz  /sdcard/Android/data/com.gonpu.app/files/models/model.bin.gz
-   adb push kata1-b18c384nbt-*.dlc     /sdcard/Android/data/com.gonpu.app/files/models/model.dlc
-   ```
+2. 模型二选一：
+   - **推荐（免权限）**：调试页点「选择模型文件(可多选)」，一次选中 `.bin.gz` 与同名 `.dlc`/`.tflite`，
+     App 会复制到私有 `filesDir/models/` 并自动填好路径；
+   - 或 adb 推到 App 外部私有目录（此目录应用自身读取**不需要**存储权限）：
+     ```bash
+     adb push kata1-b18c384nbt-*.bin.gz  /sdcard/Android/data/com.gonpu.app/files/models/model.bin.gz
+     adb push kata1-b18c384nbt-*.dlc     /sdcard/Android/data/com.gonpu.app/files/models/model.dlc
+     ```
+   - 若模型放在 /sdcard 自由目录（Android 10–12），可用「申请存储权限」按钮后再填路径。
+   - App 启动时会自动扫描这两个目录下的 `*.bin.gz`。
 3. 打开 GoNPU → 调试页：顶部显示状态 / PID / SoC·HTP；模型卡会实时做包校验（后端、存根/真权重、
    是否可运行、是否需要 `gtpForceMaxNNSize` / `humanSLProfile`）。
+4. **崩溃自动记录**：应用闪退会把堆栈写入 `files/logs/last_crash.txt`，下次打开调试页顶部直接显示
+   「上次崩溃记录」，可一键复制发给开发者。
 4. 点「启动」：首次加载 NPU 模型可能 1–2 分钟，页面会显示已等待秒数与提示；成功后状态变 Ready。
 5. 按钮依次可验证：`name/version`、`新局(19)`、`落子 B D4`、`撤销`、`开始分析`/`停止分析`、
    `AI 想一手`/`取消思考`、`杀进程(-9)`（验证崩溃检测与自动恢复）、`导出诊断`（生成可复制报告）。
