@@ -14,6 +14,7 @@ import com.gonpu.engine.EngineState
 import com.gonpu.engine.RealEndpointFactory
 import com.gonpu.engine.analyze.AnalyzeSnapshot
 import com.gonpu.engine.config.ConfigWriter
+import com.gonpu.engine.coord.Coord
 import com.gonpu.engine.config.EngineSettings
 import com.gonpu.engine.config.Timeouts
 import com.gonpu.engine.env.ElfArch
@@ -21,6 +22,9 @@ import com.gonpu.engine.env.ElfKind
 import com.gonpu.engine.env.EnvProbe
 import com.gonpu.engine.env.SocMapper
 import com.gonpu.engine.failure.FailureClassifier
+import com.gonpu.engine.game.GoGame
+import com.gonpu.engine.game.PlayResult
+import com.gonpu.engine.game.Stone
 import com.gonpu.engine.gtp.GtpOutcome
 import com.gonpu.engine.gtp.StreamEnd
 import com.gonpu.engine.model.ModelValidator
@@ -37,6 +41,8 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 
 /** M0 调试页的全部 UI 状态（单一 StateFlow，线程安全更新）。 */
 data class DebugUiState(
@@ -66,6 +72,26 @@ data class DebugUiState(
     val diagnostics: String? = null,
 )
 
+/** 对弈页状态（M1：19 路，人执黑 / AI 执白）。 */
+data class GameUiState(
+    val cells: List<Int> = List(361) { 0 },
+    val lastX: Int = -1,
+    val lastY: Int = -1,
+    val toMove: Int = 1,
+    val capturedByBlack: Int = 0,
+    val capturedByWhite: Int = 0,
+    val moveCount: Int = 0,
+    val humanColor: Int = 1,
+    val aiSeconds: Int = 5,
+    val aiThinking: Boolean = false,
+    val analyzeOn: Boolean = true,
+    val showOwnership: Boolean = true,
+    val showCandidates: Boolean = true,
+    val busy: Boolean = false,
+    val status: String = "",
+    val result: String? = null,
+)
+
 /**
  * M0 调试页 ViewModel：把 [EngineFacade] 接到 Android 环境（nativeLibraryDir / filesDir /
  * 外部 files 目录），所有阻塞调用都放在 IO 线程，回调统一汇入 [ui]。
@@ -84,6 +110,21 @@ class DebugViewModel(app: Application) : AndroidViewModel(app) {
     private var warmStartAtMs: Long = -1L
     private val gtpLock = Any()
     private val gtpEntries = ArrayDeque<String>()
+
+    // ---- 对弈状态（M1） ----
+    private val _game = MutableStateFlow(GameUiState())
+    val game: StateFlow<GameUiState> = _game
+
+    /** 所有对局引擎操作串行化（单活动事务的 GTP 会话不支持并发）。 */
+    private val gameMutex = Mutex()
+    private var goGame = GoGame()
+    private var gameStarted = false
+
+    /** 引擎异常/停止后置位；重新 Ready 时重放本地棋局。 */
+    @Volatile
+    private var needsResync = false
+    /** 棋局代次：新局/悔棋/认输时递增，用于丢弃过期的搜索结束回调。 */
+    private var gameGeneration = 0
 
     private val htpVersion: Int?
 
@@ -233,6 +274,401 @@ class DebugViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
+    // ------------------------------------------------------------ 对弈（M1）
+
+    /** 对弈页可见时调用：引擎已 Ready 且还没开过局 → 自动开新局。 */
+    fun onGameScreenVisible() {
+        if (!gameStarted && _ui.value.state is EngineState.Ready) newMatch()
+    }
+
+    /** 开新局：清空本地棋局 + 重置引擎棋盘 + 启动分析流。 */
+    fun newMatch() {
+        viewModelScope.launch(Dispatchers.IO) {
+            gameMutex.withLock {
+                val f = facade
+                if (f == null || !engineAlive(f.state)) {
+                    _game.update {
+                        it.copy(status = "引擎未就绪：请先点上方「启动引擎」；首次使用需先在「调试」页导入模型与运行库")
+                    }
+                    return@withLock
+                }
+                _game.update { it.copy(busy = true, result = null, status = "开始新局…", aiThinking = false) }
+                try {
+                    gameGeneration++
+                    stopActiveLocked(f)
+                    goGame = GoGame()
+                    if (!resetBoardLocked(f)) {
+                        _game.update { it.copy(status = "初始化棋盘失败：引擎无响应") }
+                        return@withLock
+                    }
+                    gameStarted = true
+                    _ui.update { it.copy(analyzeFrames = 0, analyze = null, lastAnalyzeEnd = "", lastTerminal = "") }
+                    publishLocked(status = "新局开始：你执黑先行，点击棋盘落子")
+                    startAnalysisLocked(f)
+                } finally {
+                    _game.update { it.copy(busy = false) }
+                }
+            }
+        }
+    }
+
+    /** 玩家点击棋盘 (x, y)。合法性本地先判，再通知引擎。 */
+    fun onBoardTap(x: Int, y: Int) {
+        val g = _game.value
+        if (g.busy) return
+        if (g.result != null) {
+            _game.update { it.copy(status = "对局已结束，点「重开」开始新局") }
+            return
+        }
+        if (g.aiThinking) {
+            _game.update { it.copy(status = "AI 思考中，请稍候（可点「取消思考」）") }
+            return
+        }
+        if (g.toMove != g.humanColor) {
+            _game.update { it.copy(status = "现在轮到 AI 落子") }
+            return
+        }
+        viewModelScope.launch(Dispatchers.IO) {
+            gameMutex.withLock {
+                val f = facade ?: return@withLock
+                if (!engineAlive(f.state)) {
+                    _game.update { it.copy(status = "引擎未就绪") }
+                    return@withLock
+                }
+                val res = goGame.play(x, y)
+                if (res is PlayResult.Illegal) {
+                    _game.update { it.copy(status = res.reason) }
+                    return@withLock
+                }
+                val mv = (res as PlayResult.Ok).move
+                stopActiveLocked(f)
+                val vertex = Coord.toGtp(x, y)
+                val out = f.request("play ${mv.color.gtp} $vertex")
+                if (out !is GtpOutcome.Reply) {
+                    goGame.undo()
+                    publishLocked(status = "引擎拒绝落子：${formatOutcome(out)}")
+                    startAnalysisLocked(f)
+                    return@withLock
+                }
+                appendGtp("→ play ${mv.color.gtp} $vertex")
+                publishLocked(status = "${stoneName(mv.color)} $vertex（第 ${goGame.moveCount} 手）")
+                if (goGame.sideToMove.code != _game.value.humanColor) {
+                    launchAiLocked(f)
+                } else {
+                    startAnalysisLocked(f)
+                }
+            }
+        }
+    }
+
+    /** 停一手（pass）。 */
+    fun passMove() {
+        val g = _game.value
+        if (g.busy || g.aiThinking || g.result != null) return
+        if (g.toMove != g.humanColor) {
+            _game.update { it.copy(status = "现在轮到 AI，不能替它停一手") }
+            return
+        }
+        viewModelScope.launch(Dispatchers.IO) {
+            gameMutex.withLock {
+                val f = facade ?: return@withLock
+                if (!engineAlive(f.state)) {
+                    _game.update { it.copy(status = "引擎未就绪") }
+                    return@withLock
+                }
+                stopActiveLocked(f)
+                val color = goGame.sideToMove
+                val out = f.request("play ${color.gtp} pass")
+                if (out !is GtpOutcome.Reply) {
+                    publishLocked(status = "引擎拒绝停一手：${formatOutcome(out)}")
+                    return@withLock
+                }
+                goGame.pass()
+                publishLocked(status = "${stoneName(color)} 停一手")
+                if (goGame.sideToMove.code != _game.value.humanColor) launchAiLocked(f) else startAnalysisLocked(f)
+            }
+        }
+    }
+
+    /** 悔棋：撤到玩家回合（AI 最后一手也一起撤掉）。 */
+    fun undoMove() {
+        if (_game.value.busy) return
+        viewModelScope.launch(Dispatchers.IO) {
+            gameMutex.withLock {
+                val f = facade ?: return@withLock
+                if (!engineAlive(f.state)) {
+                    _game.update { it.copy(status = "引擎未就绪") }
+                    return@withLock
+                }
+                if (goGame.moveCount == 0) {
+                    _game.update { it.copy(status = "没有可悔的棋") }
+                    return@withLock
+                }
+                gameGeneration++
+                stopActiveLocked(f)
+                _game.update { it.copy(aiThinking = false, result = null, status = "悔棋…") }
+                val steps = (if (goGame.sideToMove.code == _game.value.humanColor) 2 else 1)
+                    .coerceAtMost(goGame.moveCount)
+                repeat(steps) {
+                    val out = f.request("undo")
+                    if (out is GtpOutcome.Reply) goGame.undo()
+                }
+                publishLocked(status = "已悔棋（第 ${goGame.moveCount} 手）", result = null)
+                if (goGame.sideToMove.code != _game.value.humanColor) {
+                    launchAiLocked(f)
+                } else {
+                    startAnalysisLocked(f)
+                }
+            }
+        }
+    }
+
+    /** 认输。 */
+    fun resign() {
+        if (_game.value.result != null) return
+        viewModelScope.launch(Dispatchers.IO) {
+            gameMutex.withLock {
+                val f = facade
+                gameGeneration++
+                if (f != null) stopActiveLocked(f)
+                _game.update { it.copy(aiThinking = false) }
+                publishLocked(status = "你已认输", result = "你已认输，白棋胜")
+            }
+        }
+    }
+
+    /** 手动触发 / 恢复 AI 落子（取消思考后或轮到 AI 却停着时用）。 */
+    fun aiMoveNow() {
+        if (_game.value.aiThinking || _game.value.result != null) return
+        viewModelScope.launch(Dispatchers.IO) {
+            gameMutex.withLock {
+                val f = facade ?: return@withLock
+                if (!engineAlive(f.state)) {
+                    _game.update { it.copy(status = "引擎未就绪") }
+                    return@withLock
+                }
+                if (goGame.sideToMove.code == _game.value.humanColor) {
+                    _game.update { it.copy(status = "现在轮到你落子") }
+                    return@withLock
+                }
+                stopActiveLocked(f)
+                launchAiLocked(f)
+            }
+        }
+    }
+
+    /** 取消当前 AI 思考。 */
+    fun cancelAi() {
+        val f = facade ?: return
+        viewModelScope.launch(Dispatchers.IO) {
+            if (f.state is EngineState.Searching) {
+                val r = f.cancelActive(900)
+                appendGtp("取消 AI 思考 ⇒ $r")
+            }
+        }
+    }
+
+    fun toggleAnalyze() {
+        _game.update { it.copy(analyzeOn = !it.analyzeOn) }
+        val on = _game.value.analyzeOn
+        viewModelScope.launch(Dispatchers.IO) {
+            gameMutex.withLock {
+                val f = facade ?: return@withLock
+                if (!engineAlive(f.state)) return@withLock
+                if (on) {
+                    startAnalysisLocked(f)
+                } else if (f.state is EngineState.Analyzing) {
+                    f.cancelActive(800)
+                }
+            }
+        }
+    }
+
+    fun toggleOwnership() = _game.update { it.copy(showOwnership = !it.showOwnership) }
+
+    fun toggleCandidates() = _game.update { it.copy(showCandidates = !it.showCandidates) }
+
+    fun setAiSeconds(sec: Int) = _game.update { it.copy(aiSeconds = sec.coerceIn(1, 60)) }
+
+    // ---- 对弈内部工具 ----
+
+    private fun engineAlive(st: EngineState): Boolean =
+        st is EngineState.Ready || st is EngineState.Analyzing || st is EngineState.Searching
+
+    private fun stopActiveLocked(f: EngineFacade) {
+        if (f.state is EngineState.Analyzing || f.state is EngineState.Searching) {
+            f.cancelActive(1000)
+        }
+    }
+
+    private fun resetBoardLocked(f: EngineFacade): Boolean {
+        for (cmd in listOf("boardsize 19", "clear_board", "komi 7.5", "kata-set-rules Chinese")) {
+            if (f.request(cmd) !is GtpOutcome.Reply) return false
+        }
+        return true
+    }
+
+    private fun publishLocked(
+        status: String? = null,
+        result: String? = _game.value.result,
+        aiThinking: Boolean = _game.value.aiThinking,
+    ) {
+        val snap = goGame.snapshot()
+        _game.update {
+            it.copy(
+                cells = snap.cells,
+                lastX = snap.lastX,
+                lastY = snap.lastY,
+                toMove = snap.toMove.code,
+                capturedByBlack = snap.blackCaptured,
+                capturedByWhite = snap.whiteCaptured,
+                moveCount = snap.moveCount,
+                status = status ?: it.status,
+                result = result,
+                aiThinking = aiThinking,
+            )
+        }
+    }
+
+    private fun startAnalysisLocked(f: EngineFacade) {
+        val g = _game.value
+        if (!g.analyzeOn || g.result != null) return
+        if (f.state !is EngineState.Ready) return
+        val color = goGame.sideToMove.gtp
+        if (f.startAnalyze(color, intervalMs = 100, maxMoves = 5)) {
+            appendGtp("→ kata-analyze $color 10 …")
+        }
+    }
+
+    /** 调用方需持有 [gameMutex]。 */
+    private fun launchAiLocked(f: EngineFacade) {
+        val aiColor = goGame.sideToMove
+        val sec = _game.value.aiSeconds.coerceIn(1, 60)
+        // 每步思考上限：用 absolute 重置该方时钟（否则引擎用默认 1s+5×5s 的回落时限）
+        f.request("kata-time_settings absolute $sec")
+        _ui.update { it.copy(analyzeFrames = 0, analyze = null, lastAnalyzeEnd = "") }
+        val gen = gameGeneration
+        val ok = try {
+            f.startSearch(aiColor.gtp, intervalMs = 100, maxMoves = 5) { end ->
+                viewModelScope.launch(Dispatchers.IO) { handleSearchEnd(end, gen) }
+            }
+        } catch (_: Exception) {
+            false
+        }
+        if (!ok) {
+            publishLocked(status = "AI 搜索启动失败（引擎未就绪）")
+        } else {
+            appendGtp("→ kata-search_analyze_cancellable ${aiColor.gtp} 10 …")
+            publishLocked(status = "${stoneName(aiColor)} 思考中…（每步上限 ${sec}s）", aiThinking = true)
+        }
+    }
+
+    private suspend fun handleSearchEnd(end: StreamEnd, gen: Int) {
+        gameMutex.withLock {
+            if (gen != gameGeneration) return@withLock // 新局/悔棋/认输后的过期回调
+            _game.update { it.copy(aiThinking = false) }
+            when (end) {
+                is StreamEnd.Completed -> {
+                    val line = end.terminalLine?.trim()
+                    _ui.update { it.copy(lastTerminal = "Completed(${line ?: "无终局行"})") }
+                    when {
+                        line == null -> publishLocked(status = "搜索结束但没有落子结果")
+                        line.contains("cancelled", true) ->
+                            publishLocked(status = "已取消 AI 思考；轮到${stoneName(goGame.sideToMove)}，可点「AI 走一手」继续")
+                        line.startsWith("play ") -> {
+                            val vertex = line.removePrefix("play ").trim()
+                            val aiColor = goGame.sideToMove
+                            val f = facade
+                            when {
+                                vertex.equals("resign", true) -> {
+                                    val winner = if (aiColor == Stone.BLACK) "白" else "黑"
+                                    publishLocked(
+                                        status = "${stoneName(aiColor)} 认输",
+                                        result = "${stoneName(aiColor)}认输，${winner}棋胜",
+                                    )
+                                }
+                                vertex.equals("pass", true) -> {
+                                    f?.request("play ${aiColor.gtp} pass")
+                                    goGame.pass()
+                                    publishLocked(status = "${stoneName(aiColor)} 停一手")
+                                    afterAiMoveLocked(f)
+                                }
+                                else -> {
+                                    val p = Coord.fromGtp(vertex)
+                                    if (p == null) {
+                                        publishLocked(status = "无法解析 AI 落子: $line")
+                                        return@withLock
+                                    }
+                                    if (!applyVertexLocked(aiColor, vertex)) return@withLock
+                                    publishLocked(status = "${stoneName(aiColor)} 落子 $vertex（第 ${goGame.moveCount} 手）")
+                                    afterAiMoveLocked(f)
+                                }
+                            }
+                        }
+                        else -> publishLocked(status = "搜索返回: $line")
+                    }
+                }
+                is StreamEnd.Failed -> publishLocked(status = "搜索被拒: ${end.message}")
+                is StreamEnd.Broken -> publishLocked(status = "搜索中断（引擎异常，等待自动恢复）")
+            }
+        }
+    }
+
+    private fun applyVertexLocked(color: Stone, vertex: String): Boolean {
+        val p = Coord.fromGtp(vertex)
+        if (p == null) {
+            _game.update { it.copy(status = "非法坐标: $vertex") }
+            return false
+        }
+        val res = goGame.play(p.first, p.second)
+        if (res is PlayResult.Illegal) {
+            _game.update { it.copy(status = "AI 落子与本地规则冲突: ${res.reason}") }
+            return false
+        }
+        facade?.request("play ${color.gtp} $vertex")
+        appendGtp("→ play ${color.gtp} $vertex")
+        return true
+    }
+
+    private fun afterAiMoveLocked(f: EngineFacade?) {
+        if (f == null || _game.value.result != null) return
+        if (goGame.sideToMove.code == _game.value.humanColor) {
+            startAnalysisLocked(f)
+        } else {
+            launchAiLocked(f)
+        }
+    }
+
+    /** 引擎崩溃自动恢复后：重放本地棋局到新进程，再恢复分析 / AI 回合。 */
+    private suspend fun resyncAfterRecovery() {
+        gameMutex.withLock {
+            val f = facade ?: return@withLock
+            if (f.state !is EngineState.Ready || !gameStarted) return@withLock
+            _game.update { it.copy(aiThinking = false, status = "引擎已恢复，正在恢复棋局…") }
+            if (!resetBoardLocked(f)) {
+                _game.update { it.copy(status = "引擎已恢复，但棋盘同步失败") }
+                return@withLock
+            }
+            for (m in goGame.moves) {
+                f.request("play ${m.color.gtp} ${m.vertex}")
+            }
+            publishLocked(status = "已恢复棋局（第 ${goGame.moveCount} 手）", result = _game.value.result)
+            if (_game.value.result == null) {
+                if (goGame.sideToMove.code != _game.value.humanColor) {
+                    launchAiLocked(f)
+                } else {
+                    startAnalysisLocked(f)
+                }
+            }
+        }
+    }
+
+    private fun stoneName(s: Stone): String = when (s) {
+        Stone.BLACK -> "黑"
+        Stone.WHITE -> "白"
+        else -> "空"
+    }
+
     // ------------------------------------------------------------ 模型导入与崩溃记录
 
     /**
@@ -325,6 +761,9 @@ class DebugViewModel(app: Application) : AndroidViewModel(app) {
             if (st is EngineState.Launching && st.attempt > 1) {
                 warmStartAtMs = SystemClock.elapsedRealtime()
             }
+            if (st is EngineState.Failed || st is EngineState.Stopped) {
+                needsResync = true
+            }
             var hint = ""
             if (st is EngineState.Failed) {
                 appendGtp("状态 → Failed(${st.kind}: ${st.detail})")
@@ -336,6 +775,10 @@ class DebugViewModel(app: Application) : AndroidViewModel(app) {
             }
             _ui.update { it.copy(state = st, pid = f.pid, failureHint = hint) }
             refreshLogs()
+            if (st is EngineState.Ready && needsResync) {
+                needsResync = false
+                viewModelScope.launch(Dispatchers.IO) { resyncAfterRecovery() }
+            }
         }
         f.onStderr = { refreshLogs() }
         f.onAnalyze = { snap ->

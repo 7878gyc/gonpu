@@ -16,7 +16,8 @@ Android NPU 引擎，arm64-v8a）。
 | PRD（需求定稿 v1.2） | ✅ [docs/PRD.md](docs/PRD.md) |
 | M0 技术方案（EngineGateway） | ✅ [docs/TECH-M0-EngineGateway.md](docs/TECH-M0-EngineGateway.md) |
 | 工程骨架 + CI（本仓库起点） | ✅ Android 骨架（Kotlin + Compose）、`:engine` 纯 Kotlin 模块、GitHub Actions |
-| M0 实现（引擎接入层） | ✅ 代码完成（87 个单测）：核心层 + **App 调试页**；🧪 待真机核对（技术方案 §13.4 的 16 项） |
+| M0 实现（引擎接入层） | ✅ 代码完成：核心层 + **App 调试页**；🧪 部分真机核对已完成（2009/分析命令已修） |
+| M1 对弈与分析界面 | 🚧 第一版：19 路棋盘 Canvas、人（黑）机（白）对弈、胜率条/候选点/形势叠加、悔棋/停手/认输；待真机验证 |
 
 产品定位、功能范围与验收标准见 PRD；M0 的目标与真机核对清单见技术方案 §13。
 
@@ -24,8 +25,9 @@ Android NPU 引擎，arm64-v8a）。
 
 ```
 docs/                   PRD 与技术方案
-app/                    Android App（Jetpack Compose：M0 调试页 DebugScreen + DebugViewModel，真实引擎接入）
+app/                    Android App（Jetpack Compose：底栏「对弈」GameScreen +「调试」DebugScreen，共用一个 ViewModel）
 engine/                 纯 Kotlin 引擎接入层（无 Android 依赖，可 JVM 单测）
+  game/                 GoGame：19 路围棋规则（提子/自杀/位置超级劫/悔棋/pass）
   process/              ProcessEndpoint 接口 + EngineProcess（真实进程/管道读线程）
   gtp/                  GtpSession：单活动事务、请求/流/取消/错误、空行终结
   analyze/              AnalyzeParser（行解析）+ AnalyzeState（帧累积）
@@ -41,6 +43,21 @@ engine/                 纯 Kotlin 引擎接入层（无 Android 依赖，可 JV
 
 M0 已按技术方案 §3 落地核心接口（`EngineFacade` / `GtpSession` / `EngineProcess` 等），
 调试页（§16）已接入真实引擎；剩余：真机核对清单（§13.4）。
+
+### M1 对弈页怎么用
+
+1. 装好新 APK 后打开，默认在「对弈」页；若引擎未启动，点顶部卡片里的 **「启动引擎」**
+   （模型路径/运行库在「调试」页准备好；首次加载 NPU 模型 1–2 分钟内）。
+2. 引擎 Ready 后会自动开新局：你执黑，点击棋盘落子（本地先判提子/自杀/劫，再同步给引擎）。
+3. 你落子后 AI（白）自动思考并落子；**AI 每步上限** 可选 2s / 5s / 10s / 20s（通过
+   `kata-time_settings absolute N` 每步重置时钟）。AI 思考中点「取消思考」可中断，之后点
+   「AI 走一手」继续。
+4. 棋盘叠加：
+   - **胜率条**：黑/白胜率（来自 `rootInfo.winrate`，已从行棋方视角换算成黑方视角）+ scoreLead；
+   - **候选点**：前 3 个候选画成带胜率数字的圆标（蓝色描边）；
+   - **形势**：`ownership` 半透明色块（黑/白归属），可分别用「分析/形势/候选」按钮开关。
+5. 悔棋会撤到你的回合（AI 的最后一手一起撤）；「停一手」= pass；「认输」结束本局。
+6. 若引擎崩溃会自动重启并重放本地棋局（`resyncAfterRecovery`）。
 
 ### M0 调试页怎么用
 
