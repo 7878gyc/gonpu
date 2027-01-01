@@ -16,7 +16,7 @@ Android NPU 引擎，arm64-v8a）。
 | PRD（需求定稿 v1.2） | ✅ [docs/PRD.md](docs/PRD.md) |
 | M0 技术方案（EngineGateway） | ✅ [docs/TECH-M0-EngineGateway.md](docs/TECH-M0-EngineGateway.md) |
 | 工程骨架 + CI（本仓库起点） | ✅ Android 骨架（Kotlin + Compose）、`:engine` 纯 Kotlin 模块、GitHub Actions |
-| M0 实现（引擎接入层） | 🚧 进行中（已完成：坐标工具、分析流解析器及单测） |
+| M0 实现（引擎接入层） | 🚧 核心层已完成（86 个单测）：进程接入、GTP 会话、门面/状态机、分析解析与累积、配置生成、模型校验、环境探测、失败归类、日志环；待办：App 调试页 + 真机核对 |
 
 产品定位、功能范围与验收标准见 PRD；M0 的目标与真机核对清单见技术方案 §13。
 
@@ -26,13 +26,21 @@ Android NPU 引擎，arm64-v8a）。
 docs/                   PRD 与技术方案
 app/                    Android App（Jetpack Compose，占位界面）
 engine/                 纯 Kotlin 引擎接入层（无 Android 依赖，可 JVM 单测）
+  process/              ProcessEndpoint 接口 + EngineProcess（真实进程/管道读线程）
+  gtp/                  GtpSession：单活动事务、请求/流/取消/错误、空行终结
+  analyze/              AnalyzeParser（行解析）+ AnalyzeState（帧累积）
+  config/               EngineSettings / Timeouts + ConfigWriter（gtp.cfg 生成）
+  model/                ModelValidator（与引擎 detectBackend 对齐的模型包校验）
+  env/                  SocMapper（SoC→HTP）+ EnvProbe（运行库路径探测）
+  failure/              FailureClassifier（stderr + 退出码归因）
+  log/                  LogRing（环形日志）
   coord/                19×19 坐标（内部/GTP/SGF）
-  analyze/              kata-analyze 输出解析器
+  EngineFacade.kt       门面：启动/就绪握手/请求/分析/搜索/取消/崩溃自动恢复
 .github/workflows/      Android CI
 ```
 
-后续模块（M0 进行中）：`EngineProcess` / `GtpSession` / `EngineStateMachine` / `ConfigWriter` /
-`ModelValidator` / `EnvProbe`，接口契约见技术方案 §3。
+M0 已按技术方案 §3 落地核心接口（`EngineFacade` / `GtpSession` / `EngineProcess` 等），
+其余待办：App 调试页（§16）与真机核对清单（§13.4）。
 
 ## 构建
 
