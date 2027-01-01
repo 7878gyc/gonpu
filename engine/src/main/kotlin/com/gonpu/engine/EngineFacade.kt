@@ -92,6 +92,9 @@ class EngineFacade(
     val logs: List<LogEntry> get() = logRing.snapshot()
     val analyze: AnalyzeSnapshot get() = analyzeState.snapshot()
 
+    /** 当前引擎进程 pid；未运行时为 -1。 */
+    val pid: Long get() = lock.withLock { endpoint?.pid ?: -1L }
+
     // ------------------------------------------------------------ 生命周期
 
     /**
@@ -333,6 +336,18 @@ class EngineFacade(
     fun cancelActive(graceMs: Long = 500L): CancelResult {
         val sess = lock.withLock { session } ?: return CancelResult.NotActive
         return sess.cancelActive(graceMs)
+    }
+
+    /**
+     * 模拟 `kill -9`：直接强杀当前引擎进程（不写 quit）。
+     * 用于调试页验证看门狗/崩溃恢复链路；运行中的进程会走 [onProcessExit] → 自动恢复。
+     */
+    fun killProcessForcibly() {
+        val ep = lock.withLock { endpoint } ?: return
+        try {
+            ep.destroyForcibly()
+        } catch (_: Exception) {
+        }
     }
 
     private fun handleAnalyzeLine(line: String) {

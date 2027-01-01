@@ -223,6 +223,18 @@ class EngineFacadeTest {
     // ------------------------------------------------------------ 崩溃恢复
 
     @Test
+    fun killForciblyTriggersRecoveryAndUpdatesPid() {
+        val (facade, eps) = buildFacade()
+        assertTrue(facade.start(spec))
+        assertEquals(eps[0].pid, facade.pid)
+
+        facade.killProcessForcibly()
+        await(message = "recovered after kill") { eps.size == 2 && facade.state is EngineState.Ready }
+        assertFalse(eps[0].alive)
+        assertEquals(eps[1].pid, facade.pid)
+    }
+
+    @Test
     fun crashTriggersAutoRecoveryToReady() {
         val (facade, eps) = buildFacade()
         assertTrue(facade.start(spec))

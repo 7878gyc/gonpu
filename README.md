@@ -16,7 +16,7 @@ Android NPU 引擎，arm64-v8a）。
 | PRD（需求定稿 v1.2） | ✅ [docs/PRD.md](docs/PRD.md) |
 | M0 技术方案（EngineGateway） | ✅ [docs/TECH-M0-EngineGateway.md](docs/TECH-M0-EngineGateway.md) |
 | 工程骨架 + CI（本仓库起点） | ✅ Android 骨架（Kotlin + Compose）、`:engine` 纯 Kotlin 模块、GitHub Actions |
-| M0 实现（引擎接入层） | 🚧 核心层已完成（86 个单测）：进程接入、GTP 会话、门面/状态机、分析解析与累积、配置生成、模型校验、环境探测、失败归类、日志环；待办：App 调试页 + 真机核对 |
+| M0 实现（引擎接入层） | ✅ 代码完成（87 个单测）：核心层 + **App 调试页**；🧪 待真机核对（技术方案 §13.4 的 16 项） |
 
 产品定位、功能范围与验收标准见 PRD；M0 的目标与真机核对清单见技术方案 §13。
 
@@ -24,7 +24,7 @@ Android NPU 引擎，arm64-v8a）。
 
 ```
 docs/                   PRD 与技术方案
-app/                    Android App（Jetpack Compose，占位界面）
+app/                    Android App（Jetpack Compose：M0 调试页 DebugScreen + DebugViewModel，真实引擎接入）
 engine/                 纯 Kotlin 引擎接入层（无 Android 依赖，可 JVM 单测）
   process/              ProcessEndpoint 接口 + EngineProcess（真实进程/管道读线程）
   gtp/                  GtpSession：单活动事务、请求/流/取消/错误、空行终结
@@ -40,7 +40,23 @@ engine/                 纯 Kotlin 引擎接入层（无 Android 依赖，可 JV
 ```
 
 M0 已按技术方案 §3 落地核心接口（`EngineFacade` / `GtpSession` / `EngineProcess` 等），
-其余待办：App 调试页（§16）与真机核对清单（§13.4）。
+调试页（§16）已接入真实引擎；剩余：真机核对清单（§13.4）。
+
+### M0 调试页怎么用
+
+1. 安装 debug APK（CI 产物，或 `./gradlew :app:assembleDebug`）。
+2. 把模型放到 App 的外部私有目录（默认路径）：
+   ```bash
+   # 以 b18 DLC 为例：存根 + 同名加速文件
+   adb push kata1-b18c384nbt-*.bin.gz  /sdcard/Android/data/com.gonpu.app/files/models/model.bin.gz
+   adb push kata1-b18c384nbt-*.dlc     /sdcard/Android/data/com.gonpu.app/files/models/model.dlc
+   ```
+3. 打开 GoNPU → 调试页：顶部显示状态 / PID / SoC·HTP；模型卡会实时做包校验（后端、存根/真权重、
+   是否可运行、是否需要 `gtpForceMaxNNSize` / `humanSLProfile`）。
+4. 点「启动」：首次加载 NPU 模型可能 1–2 分钟，页面会显示已等待秒数与提示；成功后状态变 Ready。
+5. 按钮依次可验证：`name/version`、`新局(19)`、`落子 B D4`、`撤销`、`开始分析`/`停止分析`、
+   `AI 想一手`/`取消思考`、`杀进程(-9)`（验证崩溃检测与自动恢复）、`导出诊断`（生成可复制报告）。
+6. 输入框可发任意普通 GTP 命令；「缩短超时」开关把启动 300s/命令 10s 降到 15s/3s 便于验证失败路径。
 
 ## 构建
 

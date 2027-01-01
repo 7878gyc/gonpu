@@ -1,0 +1,452 @@
+package com.gonpu.app
+
+import android.app.Application
+import android.os.Build
+import android.os.SystemClock
+import androidx.lifecycle.AndroidViewModel
+import androidx.lifecycle.viewModelScope
+import com.gonpu.engine.EngineFacade
+import com.gonpu.engine.EngineLaunchSpec
+import com.gonpu.engine.EngineState
+import com.gonpu.engine.RealEndpointFactory
+import com.gonpu.engine.analyze.AnalyzeSnapshot
+import com.gonpu.engine.config.ConfigWriter
+import com.gonpu.engine.config.EngineSettings
+import com.gonpu.engine.config.Timeouts
+import com.gonpu.engine.env.EnvProbe
+import com.gonpu.engine.env.SocMapper
+import com.gonpu.engine.gtp.GtpOutcome
+import com.gonpu.engine.gtp.StreamEnd
+import com.gonpu.engine.model.ModelValidator
+import com.gonpu.engine.model.ValidationResult
+import com.gonpu.engine.model.WeightKind
+import java.io.File
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+
+/** M0 调试页的全部 UI 状态（单一 StateFlow，线程安全更新）。 */
+data class DebugUiState(
+    val state: EngineState = EngineState.Unconfigured,
+    val pid: Long = -1L,
+    val modelPath: String = "",
+    val modelSummary: String = "",
+    val socSummary: String = "",
+    val forceMaxNn: Boolean = false,
+    val humanProfile: String = "",
+    val fastTimeouts: Boolean = false,
+    val busy: Boolean = false,
+    /** Launching/Warming 开始后的已等待秒数。 */
+    val elapsedSec: Int = 0,
+    val lastGtpResponse: String = "",
+    val gtpLog: List<String> = emptyList(),
+    val engineLogs: List<String> = emptyList(),
+    val analyzeFrames: Int = 0,
+    val analyze: AnalyzeSnapshot? = null,
+    val lastAnalyzeEnd: String = "",
+    val lastTerminal: String = "",
+    val diagnostics: String? = null,
+)
+
+/**
+ * M0 调试页 ViewModel：把 [EngineFacade] 接到 Android 环境（nativeLibraryDir / filesDir /
+ * 外部 files 目录），所有阻塞调用都放在 IO 线程，回调统一汇入 [ui]。
+ */
+class DebugViewModel(app: Application) : AndroidViewModel(app) {
+
+    private val _ui = MutableStateFlow(DebugUiState())
+    val ui: StateFlow<DebugUiState> = _ui
+
+    @Volatile
+    private var facade: EngineFacade? = null
+
+    @Volatile
+    private var facadeFast: Boolean? = null
+
+    private var warmStartAtMs: Long = -1L
+    private val gtpLock = Any()
+    private val gtpEntries = ArrayDeque<String>()
+
+    private val htpVersion: Int?
+
+    init {
+        val a = getApplication<Application>()
+        val defaultModel = File(a.getExternalFilesDir(null) ?: a.filesDir, "models/model.bin.gz").absolutePath
+        val soc = detectSoc()
+        htpVersion = SocMapper.htpVersionForSoc(soc)
+        val hardware = listOfNotNull(soc, Build.HARDWARE?.takeIf { it.isNotBlank() }).joinToString(" / ")
+        _ui.value = _ui.value.copy(
+            modelPath = defaultModel,
+            socSummary = "${hardware.ifBlank { "SoC 未知" }} · " +
+                (htpVersion?.let { "HTP v$it" } ?: "HTP 未知"),
+        )
+        refreshModelSummary()
+        startTicker()
+    }
+
+    // ------------------------------------------------------------ 表单输入
+
+    fun onModelPathChange(value: String) {
+        _ui.update { it.copy(modelPath = value) }
+        refreshModelSummary()
+    }
+
+    fun onForceMaxNnChange(value: Boolean) = _ui.update { it.copy(forceMaxNn = value) }
+
+    fun onHumanProfileChange(value: String) = _ui.update { it.copy(humanProfile = value) }
+
+    fun onFastTimeoutsChange(value: Boolean) = _ui.update { it.copy(fastTimeouts = value) }
+
+    fun dismissDiagnostics() = _ui.update { it.copy(diagnostics = null) }
+
+    // ------------------------------------------------------------ 生命周期动作
+
+    fun start() {
+        if (_ui.value.busy) return
+        val model = File(_ui.value.modelPath.trim())
+        if (!model.isFile) {
+            showError("模型文件不存在：${model.absolutePath}")
+            return
+        }
+        warmStartAtMs = SystemClock.elapsedRealtime()
+        _ui.update {
+            it.copy(
+                busy = true, elapsedSec = 0, lastTerminal = "", lastAnalyzeEnd = "",
+                analyze = null, analyzeFrames = 0,
+            )
+        }
+        viewModelScope.launch(Dispatchers.IO) {
+            try {
+                val f = ensureFacade()
+                val spec = buildSpec()
+                val ok = f.start(spec)
+                appendGtp(if (ok) "启动完成 → Ready" else "启动失败 → ${f.state}")
+            } catch (e: Exception) {
+                appendGtp("启动异常: ${e.message}")
+            }
+            _ui.update { it.copy(busy = false) }
+            refreshLogs()
+        }
+    }
+
+    fun stop() {
+        val f = facade ?: return
+        if (_ui.value.busy) return
+        _ui.update { it.copy(busy = true) }
+        viewModelScope.launch(Dispatchers.IO) {
+            f.stop()
+            appendGtp("引擎已停止")
+            _ui.update { it.copy(busy = false) }
+            refreshLogs()
+        }
+    }
+
+    /** 调试页「杀进程」：直接强杀引擎（模拟 kill -9），验证崩溃检测与自动恢复。 */
+    fun killEngine() {
+        val f = facade ?: return
+        f.killProcessForcibly()
+        appendGtp("kill -9 → 等待自动恢复")
+    }
+
+    // ------------------------------------------------------------ GTP 动作
+
+    fun nameVersion() = runSequence(listOf("name", "version"))
+
+    fun newGame() = runSequence(listOf("boardsize 19", "clear_board", "komi 7.5", "kata-set-rules Chinese"))
+
+    fun playD4() = runSequence(listOf("play B D4"))
+
+    fun undo() = runSequence(listOf("undo"))
+
+    fun sendCommand(command: String) {
+        val cmd = command.trim()
+        if (cmd.isEmpty()) return
+        val f = facade
+        if (f == null) {
+            showError("引擎尚未启动")
+            return
+        }
+        appendGtp("→ $cmd")
+        viewModelScope.launch(Dispatchers.IO) {
+            val out = f.request(cmd)
+            val text = formatOutcome(out)
+            _ui.update { it.copy(lastGtpResponse = "$cmd ⇒ $text") }
+            appendGtp("← ${text.take(300)}")
+        }
+    }
+
+    fun startAnalyze() {
+        val f = facade ?: run { showError("引擎尚未启动"); return }
+        _ui.update { it.copy(analyzeFrames = 0, analyze = null, lastAnalyzeEnd = "") }
+        val ok = try {
+            f.startAnalyze(color = 'B', intervalMs = 100, maxMoves = 5)
+        } catch (e: Exception) {
+            showError("开始分析异常：${e.message}")
+            false
+        }
+        if (!ok) showError("开始分析失败（引擎未就绪或已有流在运行）") else appendGtp("→ kata-analyze B 10 …")
+    }
+
+    fun searchOneMove() {
+        val f = facade ?: run { showError("引擎尚未启动"); return }
+        _ui.update { it.copy(analyzeFrames = 0, analyze = null, lastTerminal = "") }
+        val ok = try {
+            f.startSearch(color = 'W', intervalMs = 100, maxMoves = 5) { end ->
+                _ui.update { it.copy(lastTerminal = describeEnd(end)) }
+            }
+        } catch (e: Exception) {
+            showError("开始搜索异常：${e.message}")
+            false
+        }
+        if (!ok) showError("开始搜索失败（引擎未就绪或已有流在运行）") else appendGtp("→ kata-search_analyze_cancellable W 10 …")
+    }
+
+    fun cancelStream() {
+        val f = facade ?: run { showError("引擎尚未启动"); return }
+        viewModelScope.launch(Dispatchers.IO) {
+            val r = f.cancelActive(600)
+            appendGtp("取消流 ⇒ $r")
+        }
+    }
+
+    // ------------------------------------------------------------ 内部实现
+
+    private fun ensureFacade(): EngineFacade {
+        val fast = _ui.value.fastTimeouts
+        val existing = facade
+        if (existing != null && facadeFast == fast) return existing
+        existing?.shutdown()
+
+        val timeouts = if (fast) {
+            Timeouts(initialLoadMs = 15_000L, commandMs = 3_000L, quitMs = 800L, stallMs = 2_000L)
+        } else {
+            Timeouts()
+        }
+        val f = EngineFacade(RealEndpointFactory(), timeouts)
+        f.onState = { st ->
+            if (st is EngineState.Launching && st.attempt > 1) {
+                warmStartAtMs = SystemClock.elapsedRealtime()
+            }
+            if (st is EngineState.Failed) appendGtp("状态 → Failed(${st.kind}: ${st.detail})")
+            _ui.update { it.copy(state = st, pid = f.pid) }
+            refreshLogs()
+        }
+        f.onStderr = { refreshLogs() }
+        f.onAnalyze = { snap ->
+            _ui.update { it.copy(analyze = snap, analyzeFrames = it.analyzeFrames + 1) }
+        }
+        f.onAnalyzeEnd = { end ->
+            _ui.update { it.copy(lastAnalyzeEnd = describeEnd(end)) }
+            refreshLogs()
+        }
+        facade = f
+        facadeFast = fast
+        return f
+    }
+
+    private fun buildSpec(): EngineLaunchSpec {
+        val app = getApplication<Application>()
+        val ui = _ui.value
+        val model = File(ui.modelPath.trim()).absoluteFile
+        val modelDir = model.parentFile ?: app.filesDir
+        val cfg = File(app.filesDir, "engine/gtp.cfg")
+        val logDir = File(app.filesDir, "logs/engine")
+        logDir.mkdirs()
+
+        ConfigWriter.write(
+            EngineSettings(
+                logDir = logDir.absolutePath,
+                forceMaxNNSize = ui.forceMaxNn,
+                humanProfile = ui.humanProfile.trim().ifEmpty { null },
+            ),
+            cfg,
+        )
+
+        val nativeLib = app.applicationInfo.nativeLibraryDir
+        val runtimes = File(app.filesDir, "runtimes")
+        val adsp = listOf(
+            nativeLib,
+            File(modelDir, "hexagon").absolutePath,
+            runtimes.absolutePath,
+            File(runtimes, "hexagon").absolutePath,
+            File(app.filesDir, "app/hexagon").absolutePath,
+            "/system/lib/rfsa/adsp",
+            "/system/vendor/lib/rfsa/adsp",
+            "/dsp",
+        ).joinToString(";")
+
+        return EngineLaunchSpec(
+            enginePath = File(nativeLib, "libkatago.so").absolutePath,
+            modelPath = model.absolutePath,
+            configPath = cfg.absolutePath,
+            workDir = modelDir.absolutePath,
+            env = mapOf("ADSP_LIBRARY_PATH" to adsp),
+        )
+    }
+
+    private fun runSequence(cmds: List<String>) {
+        val f = facade ?: run { showError("引擎尚未启动，请先点「启动」"); return }
+        if (_ui.value.busy) return
+        _ui.update { it.copy(busy = true) }
+        viewModelScope.launch(Dispatchers.IO) {
+            val sb = StringBuilder()
+            for (cmd in cmds) {
+                appendGtp("→ $cmd")
+                val text = formatOutcome(f.request(cmd))
+                sb.append(cmd).append(" ⇒ ").append(text).append('\n')
+                appendGtp("← ${text.take(300)}")
+            }
+            _ui.update { it.copy(busy = false, lastGtpResponse = sb.toString().trim()) }
+            refreshLogs()
+        }
+    }
+
+    private fun formatOutcome(o: GtpOutcome): String = when (o) {
+        is GtpOutcome.Reply -> if (o.lines.isEmpty()) "(ok)" else o.text
+        is GtpOutcome.Failure -> "错误: ${o.message}"
+        is GtpOutcome.TimedOut -> "超时（${o.timeoutMs} ms）"
+        is GtpOutcome.Broken -> "断开: ${o.reason}"
+    }
+
+    private fun describeEnd(end: StreamEnd): String = when (end) {
+        is StreamEnd.Completed -> "Completed(${end.terminalLine ?: "无终局行"})"
+        is StreamEnd.Failed -> "Failed(${end.message})"
+        is StreamEnd.Broken -> "Broken(${end.reason})"
+    }
+
+    private fun showError(msg: String) {
+        _ui.update { it.copy(lastGtpResponse = msg) }
+        appendGtp("! $msg")
+    }
+
+    private fun appendGtp(line: String) {
+        val list: List<String>
+        synchronized(gtpLock) {
+            gtpEntries.addLast(line.take(300))
+            while (gtpEntries.size > 20) gtpEntries.removeFirst()
+            list = gtpEntries.toList()
+        }
+        _ui.update { it.copy(gtpLog = list) }
+    }
+
+    private fun refreshLogs() {
+        val f = facade ?: return
+        val fmt = SimpleDateFormat("HH:mm:ss.SSS", Locale.US)
+        val lines = f.logs.takeLast(80).map { e ->
+            "${fmt.format(Date(e.atMs))} ${e.source}/${e.level} ${e.text}"
+        }
+        _ui.update { it.copy(engineLogs = lines, pid = f.pid) }
+    }
+
+    private fun refreshModelSummary() {
+        val model = File(_ui.value.modelPath.trim())
+        val dir = model.absoluteFile.parentFile
+        val base = model.name.removeSuffix(".bin.gz")
+        val candidates = listOfNotNull(
+            model.takeIf { it.name.endsWith(".bin.gz") && it.isFile },
+            dir?.let { File(it, "$base.dlc") }?.takeIf { it.isFile },
+            dir?.let { File(it, "$base.tflite") }?.takeIf { it.isFile },
+        )
+        val summary = when (val r = ModelValidator.validate(candidates)) {
+            is ValidationResult.Valid -> {
+                val p = r.pkg
+                buildString {
+                    append("后端=${p.backend} · ")
+                    append(if (p.weightKind == WeightKind.STUB) "存根" else "真权重")
+                    append(" · ").append(if (p.runnable) "可运行" else "不可运行")
+                    append(" · 19路=").append(p.supports19)
+                    if (p.requiresForceMaxNNSize) append(" · 需gtpForceMaxNNSize")
+                    if (p.requiresHumanProfile) append(" · 需humanSLProfile")
+                    append(" · ").append(formatBytes(p.sizeBytes))
+                }
+            }
+            is ValidationResult.Invalid -> "校验失败：${r.message}"
+        }
+        _ui.update { it.copy(modelSummary = summary) }
+    }
+
+    // ------------------------------------------------------------ 诊断报告
+
+    fun exportDiagnostics() {
+        val app = getApplication<Application>()
+        val ui = _ui.value
+        val nativeLib = app.applicationInfo.nativeLibraryDir
+        val engine = File(nativeLib, "libkatago.so")
+        val mess = SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.US).format(Date())
+        val sb = StringBuilder()
+        sb.appendLine("GoNPU M0 诊断报告  $mess")
+        sb.appendLine("App: ${BuildConfig.VERSION_NAME} (${BuildConfig.VERSION_CODE}) · minSdk 29")
+        sb.appendLine("系统: Android ${Build.VERSION.RELEASE} (API ${Build.VERSION.SDK_INT}) · ${Build.MANUFACTURER} ${Build.MODEL}")
+        sb.appendLine("ABI: ${Build.SUPPORTED_ABIS.joinToString()}")
+        sb.appendLine("SoC: ${ui.socSummary} · hardware=${Build.HARDWARE} board=${Build.BOARD}")
+        sb.appendLine("引擎状态: ${ui.state} · pid=${ui.pid}")
+        sb.appendLine("引擎二进制: $engine (exists=${engine.exists()})")
+        sb.appendLine("模型: ${ui.modelPath}")
+        sb.appendLine("模型判定: ${ui.modelSummary}")
+        sb.appendLine("配置到引擎的选项: forceMaxNNSize=${ui.forceMaxNn} humanProfile=${ui.humanProfile.ifBlank { "-" }} fastTimeouts=${ui.fastTimeouts}")
+        sb.appendLine("分析: frames=${ui.analyzeFrames} lastEnd=${ui.lastAnalyzeEnd} terminal=${ui.lastTerminal}")
+        sb.appendLine("最近 GTP 响应:")
+        sb.appendLine(ui.lastGtpResponse.take(600).prependIndent("  "))
+        sb.appendLine("运行库探测:")
+        val appDirs = listOf(
+            File(app.filesDir, "runtimes").absolutePath,
+            File(app.filesDir, "runtimes/hexagon").absolutePath,
+        )
+        for (c in EnvProbe.probeLibraries(htpVersion, appDirs)) {
+            sb.appendLine("  - ${c.name}: " + (if (c.present) "存在 ${c.foundPath}" else "缺失"))
+        }
+        val recentLogs = facade?.logs?.takeLast(60).orEmpty()
+        sb.appendLine("最近引擎日志（${recentLogs.size} 条）:")
+        recentLogs.forEach { sb.appendLine("  " + it.text.take(300)) }
+        sb.appendLine("最近 GTP 记录:")
+        ui.gtpLog.forEach { sb.appendLine("  $it") }
+        _ui.update { it.copy(diagnostics = sb.toString()) }
+    }
+
+    private fun detectSoc(): String? {
+        val socModel = if (Build.VERSION.SDK_INT >= 31) Build.SOC_MODEL else null
+        val cpuinfoHardware = runCatching {
+            File("/proc/cpuinfo").takeIf { it.canRead() }?.useLines { lines ->
+                lines.firstOrNull { it.startsWith("Hardware", ignoreCase = true) }
+            }
+        }.getOrNull()
+        return SocMapper.extractSoc(socModel, Build.HARDWARE, Build.BOARD, cpuinfoHardware)
+    }
+
+    private fun formatBytes(v: Long): String = when {
+        v >= 1024L * 1024L -> String.format(Locale.US, "%.1f MB", v / (1024.0 * 1024.0))
+        v >= 1024L -> String.format(Locale.US, "%.0f KB", v / 1024.0)
+        else -> "$v B"
+    }
+
+    private fun startTicker() {
+        viewModelScope.launch {
+            while (isActive) {
+                val st = _ui.value.state
+                if ((st is EngineState.Launching || st is EngineState.Warming) && warmStartAtMs >= 0) {
+                    val sec = ((SystemClock.elapsedRealtime() - warmStartAtMs) / 1000L).toInt()
+                    if (sec != _ui.value.elapsedSec) _ui.update { it.copy(elapsedSec = sec) }
+                }
+                delay(500L)
+            }
+        }
+    }
+
+    override fun onCleared() {
+        val f = facade
+        if (f != null) {
+            Thread({ runCatching { f.shutdown() } }, "engine-shutdown").apply {
+                isDaemon = true
+                start()
+            }
+        }
+        super.onCleared()
+    }
+}
