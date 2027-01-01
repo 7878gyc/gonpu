@@ -1,0 +1,73 @@
+# GoNPU
+
+[![Android CI](https://github.com/7878gyc/gonpu/actions/workflows/android.yml/badge.svg)](https://github.com/7878gyc/gonpu/actions/workflows/android.yml)
+
+面向 Android 骁龙设备的围棋客户端：**对弈 + AI 分析 + 引擎/模型管理**，引擎侧使用
+[katago-npu-android](https://github.com/Fly143/katago-npu-android)（KataGo v1.19.0 的
+Android NPU 引擎，arm64-v8a）。
+
+> **非官方应用。** 本项目与 KataGo 项目、katago-npu-android 仓库作者无关联，名称与图标不使用
+> "KataGo" 标识。项目的引擎与模型均来自上游开源发布，遵循其各自许可（见文末）。
+
+## 当前状态
+
+| 阶段 | 状态 |
+| --- | --- |
+| PRD（需求定稿 v1.2） | ✅ [docs/PRD.md](docs/PRD.md) |
+| M0 技术方案（EngineGateway） | ✅ [docs/TECH-M0-EngineGateway.md](docs/TECH-M0-EngineGateway.md) |
+| 工程骨架 + CI（本仓库起点） | ✅ Android 骨架（Kotlin + Compose）、`:engine` 纯 Kotlin 模块、GitHub Actions |
+| M0 实现（引擎接入层） | 🚧 进行中（已完成：坐标工具、分析流解析器及单测） |
+
+产品定位、功能范围与验收标准见 PRD；M0 的目标与真机核对清单见技术方案 §13。
+
+## 仓库结构
+
+```
+docs/                   PRD 与技术方案
+app/                    Android App（Jetpack Compose，占位界面）
+engine/                 纯 Kotlin 引擎接入层（无 Android 依赖，可 JVM 单测）
+  coord/                19×19 坐标（内部/GTP/SGF）
+  analyze/              kata-analyze 输出解析器
+.github/workflows/      Android CI
+```
+
+后续模块（M0 进行中）：`EngineProcess` / `GtpSession` / `EngineStateMachine` / `ConfigWriter` /
+`ModelValidator` / `EnvProbe`，接口契约见技术方案 §3。
+
+## 构建
+
+前置：JDK 17、Android SDK（`ANDROID_HOME`），或直接交给 CI。
+
+```bash
+# JVM 单测（无需 Android SDK）
+./gradlew :engine:test
+
+# Debug APK（需 Android SDK；APK 需要引擎二进制才可在真机运行）
+./gradlew :app:assembleDebug
+```
+
+引擎二进制 `libkatago.so`（PIE 可执行文件，8.5 MB）**不入库**。CI 会自动从上游
+release `0.3.0` 下载到 `app/src/main/jniLibs/arm64-v8a/`（该目录已加入 `.gitignore`）。
+本地构建想带引擎时：
+
+```bash
+mkdir -p app/src/main/jniLibs/arm64-v8a
+curl -fL -o app/src/main/jniLibs/arm64-v8a/libkatago.so \
+  https://github.com/Fly143/katago-npu-android/releases/download/0.3.0/libkatago.so
+chmod 755 app/src/main/jniLibs/arm64-v8a/libkatago.so
+```
+
+CI（[android.yml](.github/workflows/android.yml)）在每次 push / PR 时执行：
+
+1. 下载引擎二进制并校验是 ELF；
+2. `./gradlew :engine:test`（单测）；
+3. `./gradlew :app:assembleDebug`（产出 debug APK，`extractNativeLibs=true`，引擎随包解压）；
+4. 上传 APK 与测试报告为构建产物（Actions → 对应运行 → Artifacts）。
+
+## 许可与归属
+
+- 本项目代码与文档：MIT（见 [LICENSE](LICENSE)）。
+- KataGo：MIT，Copyright 2025 David J Wu。
+- katago-npu-android（引擎）：MIT（基于 KataGo 的 Android NPU 移植）。
+- 模型权重与运行库（`runtime.7z` 等）来自上游发布，遵循其各自许可；高通的
+  `libSNPE.so`、`libQnn*.so`、Skel 等专有库**不随本仓库或 APK 分发**。
