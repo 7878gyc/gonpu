@@ -62,7 +62,31 @@ CI（[android.yml](.github/workflows/android.yml)）在每次 push / PR 时执�
 1. 下载引擎二进制并校验是 ELF；
 2. `./gradlew :engine:test`（单测）；
 3. `./gradlew :app:assembleDebug`（产出 debug APK，`extractNativeLibs=true`，引擎随包解压）；
-4. 上传 APK 与测试报告为构建产物（Actions → 对应运行 → Artifacts）。
+4. 上传 APK 与测试报告为构建产物（Actions → 对应运行 → Artifacts）；
+5. 推送 Telegram 构建通知（成功/失败、分支、提交、产物名、运行链接）。
+
+### Telegram 构建通知
+
+非 PR 的构建（push `main`、手动触发）结束后自动向 Telegram 推送一条消息；未配置时
+自动跳过，不影响构建。变量放在仓库 **Settings → Secrets and variables → Actions**：
+
+| Secret | 必填 | 说明 |
+| --- | --- | --- |
+| `TELEGRAM_BOT_TOKEN` | 是 | BotFather 给的 bot token（`123456:ABC...`） |
+| `TELEGRAM_CHAT_ID` | 是 | 目标会话 id：私聊找 [@userinfobot](https://t.me/userinfobot)，群组填负数 id（或 `-100...` 超级群） |
+| `TELEGRAM_MESSAGE_THREAD_ID` | 否 | 发到论坛群某个话题（topic）时填该话题 id |
+
+命令行配置（也可在网页上配置）：
+
+```bash
+gh secret set TELEGRAM_BOT_TOKEN --repo 7878gyc/gonpu --body "123456:ABC..."
+gh secret set TELEGRAM_CHAT_ID   --repo 7878gyc/gonpu --body "-1001234567890"
+# 可选
+gh secret set TELEGRAM_MESSAGE_THREAD_ID --repo 7878gyc/gonpu --body "42"
+```
+
+> 注意：bot 需与你指定的 chat 有过互动（私聊先 `/start`，群组把 bot 拉进群并允许发言），
+> 否则 Telegram 会返回 `chat not found` / `Bad Request`。通知步骤失败只记 warning，不会把构建标红。
 
 ## 许可与归属
 

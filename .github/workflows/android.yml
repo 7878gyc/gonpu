@@ -72,3 +72,69 @@ jobs:
             engine/build/reports/tests/
             engine/build/test-results/
           if-no-files-found: ignore
+
+      # 非 PR 的构建结束后推送 Telegram 通知。
+      # 需要的仓库 Secrets（Settings → Secrets and variables → Actions）：
+      #   TELEGRAM_BOT_TOKEN          必填  BotFather 提供的 bot token
+      #   TELEGRAM_CHAT_ID            必填  目标 chat / group / channel id（群组通常是负数）
+      #   TELEGRAM_MESSAGE_THREAD_ID  可选  话题（topic）的 message_thread_id
+      # 未配置时自动跳过，不影响构建结果。
+      - name: Notify Telegram
+        if: always() && github.event_name != 'pull_request'
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          TELEGRAM_MESSAGE_THREAD_ID: ${{ secrets.TELEGRAM_MESSAGE_THREAD_ID }}
+          JOB_STATUS: ${{ job.status }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          REPO: ${{ github.repository }}
+          BRANCH: ${{ github.ref_name }}
+          ACTOR: ${{ github.actor }}
+          EVENT: ${{ github.event_name }}
+          SHA: ${{ github.sha }}
+          APK_ARTIFACT: gonpu-debug-apk-${{ github.sha }}
+        run: |
+          set -euo pipefail
+          if [ -z "${TELEGRAM_BOT_TOKEN:-}" ] || [ -z "${TELEGRAM_CHAT_ID:-}" ]; then
+            echo "Telegram secrets not configured (TELEGRAM_BOT_TOKEN / TELEGRAM_CHAT_ID); skipping notification."
+            exit 0
+          fi
+
+          esc() { printf '%s' "$1" | sed -e 's/&/\&amp;/g' -e 's/</\&lt;/g' -e 's/>/\&gt;/g'; }
+
+          if [ "$JOB_STATUS" = "success" ]; then
+            ICON="✅"; TITLE="构建成功"
+            ARTIFACT_LINE="APK 产物: <code>$(esc "$APK_ARTIFACT")</code>"
+          else
+            ICON="❌"; TITLE="构建失败"
+            ARTIFACT_LINE="APK 产物: 未生成（状态: $(esc "$JOB_STATUS")）"
+          fi
+
+          SHORT_SHA=$(printf '%s' "$SHA" | cut -c1-7)
+          SUBJECT=$(git log -1 --pretty=%s 2>/dev/null | cut -c1-90 || true)
+          SUBJECT=$(esc "${SUBJECT:-无提交说明}")
+
+          TEXT=$(printf '%s\n' \
+            "<b>${ICON} GoNPU CI · ${TITLE}</b>" \
+            "<b>仓库:</b> $(esc "$REPO") · <b>分支:</b> $(esc "$BRANCH")" \
+            "<b>提交:</b> <a href=\"https://github.com/${REPO}/commit/${SHA}\">${SHORT_SHA}</a> ${SUBJECT}" \
+            "<b>触发:</b> $(esc "$EVENT") by $(esc "$ACTOR")" \
+            "${ARTIFACT_LINE}" \
+            "<a href=\"${RUN_URL}\">查看运行日志</a>")
+
+          CURL_ARGS=(-fsS --retry 3 --retry-delay 2 --max-time 20
+            --data-urlencode "chat_id=${TELEGRAM_CHAT_ID}"
+            --data-urlencode "parse_mode=HTML"
+            --data-urlencode "disable_web_page_preview=true"
+            --data-urlencode "text=${TEXT}")
+          if [ -n "${TELEGRAM_MESSAGE_THREAD_ID:-}" ]; then
+            CURL_ARGS+=(--data-urlencode "message_thread_id=${TELEGRAM_MESSAGE_THREAD_ID}")
+          fi
+
+          if curl "${CURL_ARGS[@]}" \
+              "https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/sendMessage" \
+              -o /tmp/telegram_resp.json; then
+            echo "Telegram notification sent."
+          else
+            echo "::warning::Telegram notification failed: $(cat /tmp/telegram_resp.json 2>/dev/null || true)"
+          fi
