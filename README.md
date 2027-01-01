@@ -63,18 +63,26 @@ CI（[android.yml](.github/workflows/android.yml)）在每次 push / PR 时执�
 2. `./gradlew :engine:test`（单测）；
 3. `./gradlew :app:assembleDebug`（产出 debug APK，`extractNativeLibs=true`，引擎随包解压）；
 4. 上传 APK 与测试报告为构建产物（Actions → 对应运行 → Artifacts）；
-5. 推送 Telegram 构建通知（成功/失败、分支、提交、产物名、运行链接）。
+5. 推送 Telegram 构建通知：成功时把 **APK 作为文档一起发送**（文件名 `gonpu-debug-<短sha>.apk`），
+   消息标题与正文都带仓库名，附分支、提交、触发者、运行链接；失败时只发文本。
 
 ### Telegram 构建通知
 
-非 PR 的构建（push `main`、手动触发）结束后自动向 Telegram 推送一条消息；未配置时
-自动跳过，不影响构建。变量放在仓库 **Settings → Secrets and variables → Actions**：
+非 PR 的构建（push `main`、手动触发）结束后自动向 Telegram 推送；未配置时自动跳过，不影响构建。
+变量放在仓库 **Settings → Secrets and variables → Actions**：
 
 | Secret | 必填 | 说明 |
 | --- | --- | --- |
 | `TELEGRAM_BOT_TOKEN` | 是 | BotFather 给的 bot token（`123456:ABC...`） |
 | `TELEGRAM_CHAT_ID` | 是 | 目标会话 id：私聊找 [@userinfobot](https://t.me/userinfobot)，群组填负数 id（或 `-100...` 超级群） |
 | `TELEGRAM_MESSAGE_THREAD_ID` | 否 | 发到论坛群某个话题（topic）时填该话题 id |
+
+推送内容：
+
+- 标题：`✅ 7878gyc/gonpu · 构建成功`（带仓库名，便于一个群接多个仓库的 CI）
+- 正文：仓库、分支、提交链接与说明、触发事件/人、产物文件名、运行链接
+- 附件：构建成功时发送 `gonpu-debug-<短sha>.apk`（Telegram Bot API 单文件上限 50 MB；APK 约 27 MB）。
+  若 `sendDocument` 失败（如超限）会自动退回纯文本通知并在日志里记 warning。
 
 命令行配置（也可在网页上配置）：
 
