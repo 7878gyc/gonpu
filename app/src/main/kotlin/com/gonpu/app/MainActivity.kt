@@ -22,7 +22,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.sp
 
-/** 入口：底栏两个页签 —— 对弈（M1）与调试（M0）。 */
+/** 入口：底栏三个页签 —— 分析（主页）/ 对弈（入口）/ 调试。 */
 class MainActivity : ComponentActivity() {
 
     private val vm: DebugViewModel by viewModels()
@@ -41,7 +41,7 @@ class MainActivity : ComponentActivity() {
                                     onClick = { tab = 0 },
                                     icon = {
                                         Text(
-                                            "对弈",
+                                            "分析",
                                             fontSize = 14.sp,
                                             fontWeight = if (tab == 0) FontWeight.Bold else FontWeight.Normal,
                                         )
@@ -52,9 +52,20 @@ class MainActivity : ComponentActivity() {
                                     onClick = { tab = 1 },
                                     icon = {
                                         Text(
-                                            "调试",
+                                            "对弈",
                                             fontSize = 14.sp,
                                             fontWeight = if (tab == 1) FontWeight.Bold else FontWeight.Normal,
+                                        )
+                                    },
+                                )
+                                NavigationBarItem(
+                                    selected = tab == 2,
+                                    onClick = { tab = 2 },
+                                    icon = {
+                                        Text(
+                                            "调试",
+                                            fontSize = 14.sp,
+                                            fontWeight = if (tab == 2) FontWeight.Bold else FontWeight.Normal,
                                         )
                                     },
                                 )
@@ -67,7 +78,8 @@ class MainActivity : ComponentActivity() {
                                 .fillMaxSize(),
                         ) {
                             when (tab) {
-                                0 -> GameScreen(vm)
+                                0 -> AnalysisScreen(vm, onOpenGame = { tab = 1 })
+                                1 -> GameScreen(vm)
                                 else -> DebugScreen(vm)
                             }
                         }

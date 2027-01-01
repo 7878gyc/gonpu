@@ -35,6 +35,7 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -92,6 +93,17 @@ data class GameUiState(
     val result: String? = null,
 )
 
+/** 分析主页状态：自由摆子 + 指定行棋方。 */
+data class AnalysisUiState(
+    val cells: List<Int> = List(361) { 0 },
+    val brush: Int = 1,
+    val sideToMove: Int = 1,
+    val analyzeOn: Boolean = true,
+    val showOwnership: Boolean = true,
+    val showCandidates: Boolean = true,
+    val status: String = "",
+)
+
 /**
  * M0 调试页 ViewModel：把 [EngineFacade] 接到 Android 环境（nativeLibraryDir / filesDir /
  * 外部 files 目录），所有阻塞调用都放在 IO 线程，回调统一汇入 [ui]。
@@ -125,6 +137,19 @@ class DebugViewModel(app: Application) : AndroidViewModel(app) {
     private var needsResync = false
     /** 棋局代次：新局/悔棋/认输时递增，用于丢弃过期的搜索结束回调。 */
     private var gameGeneration = 0
+
+    // ---- 分析主页状态 ----
+    private val _analysis = MutableStateFlow(AnalysisUiState())
+    val analysis: StateFlow<AnalysisUiState> = _analysis
+
+    private val analysisMutex = Mutex()
+    private var analysisCells = IntArray(361)
+    private val analysisUndoStack = ArrayDeque<IntArray>()
+    @Volatile
+    private var analysisDirty = true
+    @Volatile
+    private var analysisActive = false
+    private var analysisSyncJob: Job? = null
 
     private val htpVersion: Int?
 
@@ -276,9 +301,26 @@ class DebugViewModel(app: Application) : AndroidViewModel(app) {
 
     // ------------------------------------------------------------ 对弈（M1）
 
-    /** 对弈页可见时调用：引擎已 Ready 且还没开过局 → 自动开新局。 */
-    fun onGameScreenVisible() {
-        if (!gameStarted && _ui.value.state is EngineState.Ready) newMatch()
+    /** 进入「对弈」页签：未开局则开新局；已开局则把引擎棋盘重置为本地棋局（分析页可能改过棋盘）。 */
+    fun onGameTabEnter() {
+        analysisActive = false
+        analysisSyncJob?.cancel()
+        if (!gameStarted) {
+            if (_ui.value.state is EngineState.Ready) newMatch()
+            return
+        }
+        viewModelScope.launch(Dispatchers.IO) {
+            gameMutex.withLock {
+                val f = facade ?: return@withLock
+                if (!engineAlive(f.state)) return@withLock
+                resyncToEngineLocked(f)
+            }
+        }
+    }
+
+    /** 停留在「对弈」页签期间引擎变成 Ready：还没开过局就自动开新局。 */
+    fun onGameEngineReady() {
+        if (!gameStarted) newMatch()
     }
 
     /** 开新局：清空本地棋局 + 重置引擎棋盘 + 启动分析流。 */
@@ -639,27 +681,190 @@ class DebugViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
+    /** 重置引擎棋盘并按本地棋局重放，之后恢复分析流或 AI 回合（调用方需持有 gameMutex）。 */
+    private suspend fun resyncToEngineLocked(f: EngineFacade) {
+        gameGeneration++
+        stopActiveLocked(f)
+        _game.update { it.copy(aiThinking = false, status = "正在同步棋局…") }
+        if (!resetBoardLocked(f)) {
+            _game.update { it.copy(status = "棋盘同步失败：引擎无响应") }
+            return
+        }
+        for (m in goGame.moves) {
+            f.request("play ${m.color.gtp} ${m.vertex}")
+        }
+        publishLocked(status = "已同步棋局（第 ${goGame.moveCount} 手）", result = _game.value.result)
+        if (_game.value.result == null) {
+            if (goGame.sideToMove.code != _game.value.humanColor) {
+                launchAiLocked(f)
+            } else {
+                startAnalysisLocked(f)
+            }
+        }
+    }
+
     /** 引擎崩溃自动恢复后：重放本地棋局到新进程，再恢复分析 / AI 回合。 */
     private suspend fun resyncAfterRecovery() {
         gameMutex.withLock {
             val f = facade ?: return@withLock
             if (f.state !is EngineState.Ready || !gameStarted) return@withLock
-            _game.update { it.copy(aiThinking = false, status = "引擎已恢复，正在恢复棋局…") }
-            if (!resetBoardLocked(f)) {
-                _game.update { it.copy(status = "引擎已恢复，但棋盘同步失败") }
-                return@withLock
-            }
-            for (m in goGame.moves) {
-                f.request("play ${m.color.gtp} ${m.vertex}")
-            }
-            publishLocked(status = "已恢复棋局（第 ${goGame.moveCount} 手）", result = _game.value.result)
-            if (_game.value.result == null) {
-                if (goGame.sideToMove.code != _game.value.humanColor) {
-                    launchAiLocked(f)
-                } else {
-                    startAnalysisLocked(f)
+            resyncToEngineLocked(f)
+        }
+    }
+
+    // ------------------------------------------------------------ 分析主页（自由摆子）
+
+    /** 进入「分析」页签：总是重新同步（从对弈切回来时引擎棋盘已被对弈占用）。 */
+    fun onAnalysisTabEnter() {
+        analysisActive = true
+        analysisDirty = true
+        triggerAnalysisSync()
+    }
+
+    /** 进入「调试」页签：暂停分析/对弈流，避免与手工 GTP 命令抢事务。 */
+    fun onDebugTabEnter() {
+        analysisActive = false
+        analysisSyncJob?.cancel()
+        viewModelScope.launch(Dispatchers.IO) {
+            gameMutex.withLock {
+                val f = facade ?: return@withLock
+                if (f.state is EngineState.Analyzing || f.state is EngineState.Searching) {
+                    stopActiveLocked(f)
                 }
             }
+        }
+    }
+
+    /** 停留在「分析」页签期间引擎变成 Ready：有未同步的改动才同步。 */
+    fun onAnalysisEngineReady() {
+        if (analysisActive && analysisDirty) triggerAnalysisSync()
+    }
+
+    private fun triggerAnalysisSync() {
+        analysisSyncJob?.cancel()
+        analysisSyncJob = viewModelScope.launch(Dispatchers.IO) {
+            delay(120) // 合并连续点按
+            if (!analysisActive) return@launch
+            analysisMutex.withLock {
+                if (!analysisActive) return@withLock
+                val f = facade ?: return@withLock
+                if (!engineAlive(f.state)) {
+                    _analysis.update { it.copy(status = "引擎未就绪：请先点「启动引擎」") }
+                    return@withLock
+                }
+                syncAnalysisLocked(f)
+            }
+        }
+    }
+
+    /** 点击分析棋盘：空点按当前刷子摆子，已有子则删除。 */
+    fun onAnalysisTap(x: Int, y: Int) {
+        if (x !in 0 until 19 || y !in 0 until 19) return
+        val idx = y * 19 + x
+        analysisUndoStack.addLast(analysisCells.copyOf())
+        while (analysisUndoStack.size > 80) analysisUndoStack.removeFirst()
+        val cur = analysisCells[idx]
+        val brush = _analysis.value.brush
+        analysisCells[idx] = if (cur != 0) 0 else brush
+        val vertex = Coord.toGtp(x, y)
+        publishAnalysis(
+            status = if (cur != 0) "已删除 $vertex" else "已摆${if (brush == 1) "黑" else "白"} $vertex",
+        )
+        analysisDirty = true
+        triggerAnalysisSync()
+    }
+
+    private fun publishAnalysis(status: String? = null) {
+        _analysis.update { it.copy(cells = analysisCells.toList(), status = status ?: it.status) }
+    }
+
+    fun analysisSetBrush(code: Int) {
+        _analysis.update { it.copy(brush = if (code == 2) 2 else 1) }
+    }
+
+    fun analysisSetSide(code: Int) {
+        val side = if (code == 2) 2 else 1
+        if (_analysis.value.sideToMove == side) return
+        _analysis.update { it.copy(sideToMove = side) }
+        analysisDirty = true
+        triggerAnalysisSync()
+    }
+
+    fun analysisUndo() {
+        val prev = analysisUndoStack.removeLastOrNull()
+        if (prev == null) {
+            _analysis.update { it.copy(status = "没有可撤销的步骤") }
+            return
+        }
+        analysisCells = prev
+        publishAnalysis(status = "已撤销上一步")
+        analysisDirty = true
+        triggerAnalysisSync()
+    }
+
+    fun analysisClear() {
+        if (_analysis.value.cells.all { it == 0 }) {
+            _analysis.update { it.copy(status = "棋盘已经是空的") }
+            return
+        }
+        analysisUndoStack.addLast(analysisCells.copyOf())
+        analysisCells = IntArray(361)
+        publishAnalysis(status = "已清空棋盘")
+        analysisDirty = true
+        triggerAnalysisSync()
+    }
+
+    fun analysisToggleAnalyze() {
+        _analysis.update { it.copy(analyzeOn = !it.analyzeOn) }
+        analysisDirty = true
+        triggerAnalysisSync()
+    }
+
+    fun analysisToggleOwnership() = _analysis.update { it.copy(showOwnership = !it.showOwnership) }
+
+    fun analysisToggleCandidates() = _analysis.update { it.copy(showCandidates = !it.showCandidates) }
+
+    /** 把当前摆子局面下发给引擎（set_position / clear_board）并重新开始分析。 */
+    private suspend fun syncAnalysisLocked(f: EngineFacade) {
+        stopActiveLocked(f)
+        val a = _analysis.value
+        for (cmd in listOf("boardsize 19", "komi 7.5", "kata-set-rules Chinese")) {
+            if (f.request(cmd) !is GtpOutcome.Reply) {
+                _analysis.update { it.copy(status = "引擎无响应（$cmd）") }
+                return
+            }
+        }
+        val pairs = buildString {
+            for (i in 0 until 361) {
+                val v = analysisCells[i]
+                if (v == 0) continue
+                if (isNotEmpty()) append(' ')
+                append(if (v == 1) "B " else "W ")
+                append(Coord.toGtp(i % 19, i / 19))
+            }
+        }
+        val setup = if (pairs.isEmpty()) "clear_board" else "set_position $pairs"
+        val out = f.request(setup)
+        if (out !is GtpOutcome.Reply) {
+            val msg = (out as? GtpOutcome.Failure)?.message ?: "引擎无响应"
+            _analysis.update { it.copy(status = "该局面被引擎拒绝（是否有无气棋子？）：$msg") }
+            return
+        }
+        _ui.update { it.copy(analyzeFrames = 0, analyze = null, lastAnalyzeEnd = "", lastTerminal = "") }
+        analysisDirty = false
+        if (!a.analyzeOn) {
+            _analysis.update { it.copy(status = "分析已关闭（打开「分析」开关即重新计算）") }
+            return
+        }
+        val color = if (a.sideToMove == 1) 'B' else 'W'
+        if (f.startAnalyze(color, intervalMs = 100, maxMoves = 5)) {
+            appendGtp("→ $setup")
+            val stones = analysisCells.count { it != 0 }
+            _analysis.update {
+                it.copy(status = "分析中：轮${if (color == 'B') "黑" else "白"} · ${stones} 子局面")
+            }
+        } else {
+            _analysis.update { it.copy(status = "分析启动失败（引擎未就绪或已有任务在跑）") }
         }
     }
 

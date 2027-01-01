@@ -38,6 +38,7 @@ import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -66,6 +67,9 @@ fun DebugScreen(vm: DebugViewModel) {
     var command by remember { mutableStateOf("") }
     val clipboard = LocalClipboardManager.current
     val context = LocalContext.current
+
+    // 进入调试页签：暂停分析/对弈流，手工 GTP 命令不会被占用的事务挡住
+    LaunchedEffect(Unit) { vm.onDebugTabEnter() }
 
     // SAF 导入模型（无需存储权限，任何目录都能选；选完复制进私有目录）
     val importLauncher = rememberLauncherForActivityResult(

@@ -67,9 +67,11 @@ fun GameScreen(vm: DebugViewModel) {
         ui.state is EngineState.Analyzing ||
         ui.state is EngineState.Searching
 
-    // 进入对弈页且引擎已就绪时自动开局（只触发一次）
+    // 进入对弈页签：未开局自动开新局 / 已开局则把引擎棋盘恢复成本地棋局
+    LaunchedEffect(Unit) { vm.onGameTabEnter() }
+    // 停留在本页期间引擎变成 Ready（如刚点启动）：自动开新局
     LaunchedEffect(ui.state) {
-        if (ui.state is EngineState.Ready) vm.onGameScreenVisible()
+        if (ui.state is EngineState.Ready) vm.onGameEngineReady()
     }
 
     Column(
@@ -83,12 +85,17 @@ fun GameScreen(vm: DebugViewModel) {
         Spacer(Modifier.height(6.dp))
 
         // ---- 胜率条 ----
-        WinrateBar(g, ui.analyze)
+        WinrateBar(g.toMove, ui.analyze)
         Spacer(Modifier.height(6.dp))
 
         // ---- 棋盘 ----
         GameBoard(
-            g = g,
+            cells = g.cells,
+            lastX = g.lastX,
+            lastY = g.lastY,
+            toMove = g.toMove,
+            showOwnership = g.showOwnership,
+            showCandidates = g.showCandidates,
             analyze = ui.analyze,
             modifier = Modifier
                 .fillMaxWidth()
@@ -207,7 +214,7 @@ fun GameScreen(vm: DebugViewModel) {
 
         // ---- 分析摘要 ----
         Spacer(Modifier.height(6.dp))
-        AnalyzeSummary(ui.analyze, g)
+        AnalyzeSummary(ui.analyze, g.toMove, g.analyzeOn)
 
         // ---- 状态行 ----
         if (g.status.isNotEmpty()) {
@@ -227,7 +234,7 @@ fun GameScreen(vm: DebugViewModel) {
 }
 
 @Composable
-private fun EngineStatusRow(
+internal fun EngineStatusRow(
     ui: DebugUiState,
     onStart: () -> Unit,
     alive: Boolean,
@@ -292,11 +299,11 @@ private fun EngineStatusRow(
 
 /** 胜率条（黑左白右，按黑方胜率填充；数据来自当前行棋方视角的 rootInfo）。 */
 @Composable
-private fun WinrateBar(g: GameUiState, analyze: AnalyzeSnapshot?) {
+internal fun WinrateBar(toMove: Int, analyze: AnalyzeSnapshot?) {
     val stmWin = analyze?.rootWinrate
-    val blackWin = stmWin?.let { if (g.toMove == 1) it else 1f - it }
+    val blackWin = stmWin?.let { if (toMove == 1) it else 1f - it }
     val stmLead = analyze?.rootScoreLead
-    val blackLead = stmLead?.let { if (g.toMove == 1) it else -it }
+    val blackLead = stmLead?.let { if (toMove == 1) it else -it }
     val visits = analyze?.rootVisits
 
     Column(Modifier.fillMaxWidth()) {
@@ -362,10 +369,15 @@ private fun WinrateBar(g: GameUiState, analyze: AnalyzeSnapshot?) {
     }
 }
 
-/** 19 路棋盘 Canvas。 */
+/** 19 路棋盘 Canvas（对弈/分析共用：摆子、形势、候选、最后一手都按参数绘制）。 */
 @Composable
-private fun GameBoard(
-    g: GameUiState,
+internal fun GameBoard(
+    cells: List<Int>,
+    lastX: Int,
+    lastY: Int,
+    toMove: Int,
+    showOwnership: Boolean,
+    showCandidates: Boolean,
     analyze: AnalyzeSnapshot?,
     modifier: Modifier = Modifier,
     onTap: (Int, Int) -> Unit,
@@ -417,11 +429,11 @@ private fun GameBoard(
 
         // 形势判断（ownership，换算成黑方视角）
         val own = analyze?.ownership
-        if (g.showOwnership && own != null && own.size == n * n) {
+        if (showOwnership && own != null && own.size == n * n) {
             for (yi in 0 until n) {
                 for (xi in 0 until n) {
                     val v = own[yi * n + xi]
-                    val blackPos = if (g.toMove == 1) v else -v
+                    val blackPos = if (toMove == 1) v else -v
                     val a = minOf(1f, abs(blackPos)) * 0.55f
                     if (a > 0.03f) {
                         val c = if (blackPos > 0) Color(0xFF000000) else Color(0xFFFFFFFF)
@@ -439,7 +451,7 @@ private fun GameBoard(
         // 棋子
         for (yi in 0 until n) {
             for (xi in 0 until n) {
-                val v = g.cells.getOrNull(yi * n + xi) ?: 0
+                val v = cells.getOrNull(yi * n + xi) ?: 0
                 if (v == 0) continue
                 val center = Offset(pad + xi * cell, pad + yi * cell)
                 val r = cell * 0.47f
@@ -454,21 +466,21 @@ private fun GameBoard(
         }
 
         // 最后一手标记
-        if (g.lastX in 0 until n && g.lastY in 0 until n) {
-            val center = Offset(pad + g.lastX * cell, pad + g.lastY * cell)
+        if (lastX in 0 until n && lastY in 0 until n) {
+            val center = Offset(pad + lastX * cell, pad + lastY * cell)
             drawCircle(Color(0xFFE53935), radius = cell * 0.15f, center = center)
         }
 
         // 候选点（前 3）：底色圆 + 胜率数字
-        if (g.showCandidates) {
+        if (showCandidates) {
             val top = analyze?.moves.orEmpty()
                 .sortedBy { it.order ?: Int.MAX_VALUE }
                 .take(3)
             top.forEachIndexed { idx, mv ->
                 val p = Coord.fromGtp(mv.move) ?: return@forEachIndexed
                 val center = Offset(pad + p.first * cell, pad + p.second * cell)
-                val discColor = if (g.toMove == 1) Color(0xDD1B1B1B) else Color(0xDDFFFFFF)
-                val textColor = if (g.toMove == 1) Color.White else Color(0xFF111111)
+                val discColor = if (toMove == 1) Color(0xDD1B1B1B) else Color(0xDDFFFFFF)
+                val textColor = if (toMove == 1) Color.White else Color(0xFF111111)
                 drawCircle(discColor, radius = cell * 0.43f, center = center)
                 drawCircle(Color(0xFF29B6F6), radius = cell * 0.43f, center = center, style = Stroke(width = cell * 0.06f))
                 val label = mv.winrate?.let { (it * 100f).roundToInt().toString() } ?: "${idx + 1}"
@@ -486,11 +498,11 @@ private fun GameBoard(
 }
 
 @Composable
-private fun AnalyzeSummary(analyze: AnalyzeSnapshot?, g: GameUiState) {
+internal fun AnalyzeSummary(analyze: AnalyzeSnapshot?, toMove: Int, analyzeOn: Boolean) {
     val top = analyze?.moves.orEmpty().sortedBy { it.order ?: Int.MAX_VALUE }.take(3)
     if (top.isEmpty()) {
         Text(
-            if (g.analyzeOn) "分析：等待第一帧…" else "分析已关闭",
+            if (analyzeOn) "分析：等待第一帧…" else "分析已关闭",
             style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
         )
@@ -498,7 +510,7 @@ private fun AnalyzeSummary(analyze: AnalyzeSnapshot?, g: GameUiState) {
     }
     Column(Modifier.fillMaxWidth()) {
         top.forEachIndexed { idx, mv ->
-            val wr = mv.winrate?.let { pct(if (g.toMove == 1) it else 1f - it) } ?: "—"
+            val wr = mv.winrate?.let { pct(if (toMove == 1) it else 1f - it) } ?: "—"
             val visits = mv.visits ?: 0
             val pv = if (mv.pv.isNotEmpty()) " PV " + mv.pv.take(6).joinToString(" ") else ""
             Text(
