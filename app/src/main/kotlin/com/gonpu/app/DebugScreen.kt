@@ -275,13 +275,18 @@ private fun ModelCard(
                     onClick = onImportRuntime,
                     modifier = Modifier.weight(1f),
                     contentPadding = PaddingValues(horizontal = 4.dp, vertical = 4.dp),
-                ) { Text("导入运行库(.so/.cat，可多选)", fontSize = 11.sp, maxLines = 1, softWrap = false) }
+                ) { Text("导入运行库(全选 lib 与 hexagon 文件)", fontSize = 11.sp, maxLines = 1, softWrap = false) }
             }
             Text(
                 ui.runtimeStatus.ifEmpty { "运行库状态未知" },
                 style = MaterialTheme.typography.bodySmall,
                 color = if (ui.runtimeStatus.startsWith("运行库: 就绪"))
                     MaterialTheme.colorScheme.secondary else MaterialTheme.colorScheme.tertiary,
+            )
+            Text(
+                "用法：把 runtime.7z 在 PC 上解压，点上面的按钮，先选中 lib/arm64-v8a 里全部文件，再选一次 hexagon/vNN 里全部文件（脚本按 ELF 架构自动放进 runtimes/ 与 runtimes/hexagon/）",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.tertiary,
             )
             Spacer(Modifier.height(6.dp))
             OutlinedTextField(

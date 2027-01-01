@@ -15,6 +15,8 @@ import com.gonpu.engine.analyze.AnalyzeSnapshot
 import com.gonpu.engine.config.ConfigWriter
 import com.gonpu.engine.config.EngineSettings
 import com.gonpu.engine.config.Timeouts
+import com.gonpu.engine.env.ElfArch
+import com.gonpu.engine.env.ElfKind
 import com.gonpu.engine.env.EnvProbe
 import com.gonpu.engine.env.SocMapper
 import com.gonpu.engine.failure.FailureClassifier
@@ -356,15 +358,121 @@ class DebugViewModel(app: Application) : AndroidViewModel(app) {
      */
     private fun stageHexagonForModel(modelDir: File) {
         val src = File(runtimesDir(), "hexagon")
-        val files = src.listFiles() ?: return
+        val files = src.listFiles()?.filter { it.isFile } ?: return
         if (files.isEmpty()) return
         try {
             val dst = File(modelDir, "hexagon").apply { mkdirs() }
+            val names = files.map { it.name }.toSet()
+            // 清掉旧版本遗留、当前 runtimes/hexagon 里已不存在的文件（例如以前导入过的 QNN skel）
+            dst.listFiles()?.forEach { old ->
+                if (old.isFile && old.name !in names) old.delete()
+            }
             for (f in files) {
-                if (!f.isFile) continue
                 val target = File(dst, f.name)
                 if (!target.isFile || target.length() != f.length()) {
                     f.copyTo(target, overwrite = true)
+                }
+            }
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun syncHexagonToModels(rt: File, a: Application) {
+        // 把所有候选模型目录下的 hexagon 都同步一份（默认 filesDir/models、外部私有 models）
+        val dirs = listOfNotNull(
+            File(a.filesDir, "models"),
+            a.getExternalFilesDir(null)?.let { File(it, "models") },
+        )
+        for (d in dirs) stageHexagonForModel(d)
+    }
+
+    /** 读文件头判断是宿主 AArch64 库还是 Hexagon DSP 库（读不到返回 NOT_ELF）。 */
+    private fun classifyRuntimeFile(a: Application, uri: Uri, name: String): ElfKind {
+        if (name.lowercase().endsWith(".cat")) return ElfKind.NOT_ELF
+        return try {
+            a.contentResolver.openInputStream(uri)?.use { ins ->
+                val buf = ByteArray(20)
+                var got = 0
+                while (got < buf.size) {
+                    val n = ins.read(buf, got, buf.size - got)
+                    if (n < 0) break
+                    got += n
+                }
+                ElfArch.classify(if (got == buf.size) buf else buf.copyOf(got))
+            } ?: ElfKind.NOT_ELF
+        } catch (_: Exception) {
+            ElfKind.NOT_ELF
+        }
+    }
+
+    private fun isDspFile(f: File): Boolean {
+        if (!f.isFile) return false
+        if (f.name.lowercase().endsWith(".cat")) return true
+        return try {
+            val buf = ByteArray(20)
+            f.inputStream().use { ins ->
+                var got = 0
+                while (got < buf.size) {
+                    val n = ins.read(buf, got, buf.size - got)
+                    if (n < 0) break
+                    got += n
+                }
+                if (got < 20) return false
+            }
+            ElfArch.classify(buf) == ElfKind.HEXAGON_DSP
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    private fun isHostAarch64(f: File): Boolean {
+        if (!f.isFile) return false
+        return try {
+            val buf = ByteArray(20)
+            f.inputStream().use { ins ->
+                var got = 0
+                while (got < buf.size) {
+                    val n = ins.read(buf, got, buf.size - got)
+                    if (n < 0) break
+                    got += n
+                }
+                if (got < 20) return false
+            }
+            ElfArch.classify(buf) == ElfKind.AARCH64
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    /**
+     * 把放错目录的运行库归位：
+     *   runtimes/ 里的 DSP ELF / .cat  -> runtimes/hexagon/
+     *   runtimes/hexagon/ 里的 AArch64 ELF -> runtimes/
+     * 这样无论用户按什么顺序、怎么多选导入，目录结构都与 runtime.7z 解压后的
+     * lib/arm64-v8a + hexagon/vNN 一致。
+     */
+    private fun normalizeRuntimeLayout() {
+        val rt = runtimesDir()
+        val hex = File(rt, "hexagon").apply { mkdirs() }
+        try {
+            rt.listFiles()?.forEach { f ->
+                if (isDspFile(f)) {
+                    val target = File(hex, f.name)
+                    if (target.exists()) target.delete()
+                    if (!f.renameTo(target)) {
+                        f.copyTo(target, overwrite = true)
+                        f.delete()
+                    }
+                }
+            }
+            hex.listFiles()?.forEach { f ->
+                if (isHostAarch64(f)) {
+                    val target = File(rt, f.name)
+                    target.delete()
+                    if (!f.renameTo(target)) {
+                        f.copyTo(target, overwrite = true)
+                        f.delete()
+                    }
                 }
             }
         } catch (_: Exception) {
@@ -379,6 +487,7 @@ class DebugViewModel(app: Application) : AndroidViewModel(app) {
         val cfg = File(app.filesDir, "engine/gtp.cfg")
         val logDir = File(app.filesDir, "logs/engine")
         logDir.mkdirs()
+        normalizeRuntimeLayout()
         stageHexagonForModel(modelDir)
 
         ConfigWriter.write(
@@ -418,15 +527,22 @@ class DebugViewModel(app: Application) : AndroidViewModel(app) {
             "/dsp",
         ).joinToString(";")
 
+        val env = mutableMapOf(
+            "ADSP_LIBRARY_PATH" to adsp,
+            "LD_LIBRARY_PATH" to ldLibraryPath,
+        )
+        // 明确告诉引擎 hexagon 目录（仅当已放好文件时），避免依赖“继承 ADSP_LIBRARY_PATH 第一段”的兜底
+        val hexDir = File(modelDir, "hexagon")
+        if (hexDir.isDirectory && hexDir.listFiles()?.isNotEmpty() == true) {
+            env["KATAGO_HEXAGON_DIR"] = hexDir.absolutePath
+        }
+
         return EngineLaunchSpec(
             enginePath = File(nativeLib, "libkatago.so").absolutePath,
             modelPath = model.absolutePath,
             configPath = cfg.absolutePath,
             workDir = modelDir.absolutePath,
-            env = mapOf(
-                "ADSP_LIBRARY_PATH" to adsp,
-                "LD_LIBRARY_PATH" to ldLibraryPath,
-            ),
+            env = env,
         )
     }
 
@@ -442,10 +558,13 @@ class DebugViewModel(app: Application) : AndroidViewModel(app) {
         val required = listOf(
             File(rt, "libSNPE.so"),
             File(rt, "libSnpeHtpV${htp}Stub.so"),
+            File(rt, "libSnpeHtpPrepare.so"),
+            File(rt, "libQnnSystem.so"),
             File(rt, "hexagon/libSnpeHtpV${htp}Skel.so"),
+            File(rt, "hexagon/libsnpehtpv${htp}.cat"),
             File(app.filesDir, "lib/libcdsprpc.so"),
         )
-        return required.filter { !it.isFile }.map { it.name }
+        return required.filter { !it.isFile }.map { it.parentFile?.name?.let { p -> if (p == "runtimes") it.name else "$p/${it.name}" } ?: it.name }
     }
 
     private fun missingRuntimeSummary(): String {
@@ -474,22 +593,36 @@ class DebugViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
+    private fun runtimeCounts(): Pair<Int, Int> {
+        val rt = runtimesDir()
+        val host = rt.listFiles()?.count { it.isFile } ?: 0
+        val hex = File(rt, "hexagon").listFiles()?.count { it.isFile } ?: 0
+        return host to hex
+    }
+
     private fun refreshRuntimeStatus() {
         val missing = missingRuntimeFiles()
-        val text = if (missing.isEmpty()) {
-            "运行库: 就绪（SNPE + HTP v${htpVersion ?: "?"} skel）"
-        } else {
-            "运行库: 未就绪（缺 ${missing.joinToString()}）— 把 runtime.7z 解压后点「导入运行库」"
+        val (host, hex) = runtimeCounts()
+        val htp = htpVersion ?: "?"
+        val text = when {
+            missing.isNotEmpty() ->
+                "运行库: 未就绪（缺 ${missing.joinToString()}）— 解压 runtime.7z 后点「导入运行库」，分别选中 lib/arm64-v8a 与 hexagon/v$htp 的全部文件"
+            host < 40 || hex < 12 ->
+                "运行库: 核心就绪（host $host / hexagon $hex）— 建议把 lib/arm64-v8a 与 hexagon/v$htp 的**全部**文件都导入，避免与系统预装的 QNN 库版本混用"
+            else ->
+                "运行库: 就绪（host $host / hexagon $hex · HTP v$htp）"
         }
         _ui.update { it.copy(runtimeStatus = text) }
     }
 
     /**
-     * 导入运行库文件（SAF 多选 .so/.cat）：把 PC 上解压出的 runtime.7z 里的文件选进来，
-     * 按名字自动放到：
-     *   - runtimes/             libSNPE.so、libc++_shared.so、libSnpeHtpV<NN>Stub.so、libtensorflowlite.so …
-     *   - runtimes/hexagon/     libSnpeHtpV<NN>Skel.so、libsnpehtpv<NN>.cat
-     *   - lib/                  libcdsprpc.so（引擎的 FastRPC 预加载位置）
+     * 导入运行库文件（SAF 多选，可一次选多个 .so / .cat）：
+     * 把 PC 上解压出的 runtime.7z 里的文件选进来，按 **ELF 架构**自动归位：
+     *   - ELF64 / AArch64  -> runtimes/            宿主库（libSNPE.so、libSnpeHtpPrepare.so、libQnnSystem.so、libQnnHtp*.so …）
+     *   - ELF32 / QDSP6 或 .cat -> runtimes/hexagon/  DSP 库（libSnpeHtpV73Skel.so、libQnnHtpV73Skel.so、libsnpehtpv73.cat …）
+     * 再同步一份到各模型目录下的 hexagon/（引擎 ADSP_LIBRARY_PATH 的首选位置）。
+     *
+     * 同名文件（如 libQnnSystem.so 在 lib/ 和 hexagon/ 各有一份，架构不同）也能区分开。
      *
      * 说明：runtime.7z 用了 7z 的 ARM64 BCJ 过滤器（0x0A），commons-compress 等纯 Java 解码器
      * 不支持，所以 M0 调试页不做应用内 7z 解压；在 PC 解压后导入即可。
@@ -500,33 +633,37 @@ class DebugViewModel(app: Application) : AndroidViewModel(app) {
         val rt = runtimesDir()
         val hex = File(rt, "hexagon")
         val libDir = File(a.filesDir, "lib")
+        val skip = listOf(
+            "libkatago", "libpython", "libsdl2", "libopencv", "libmain.so",
+            "libimgtosgf", "libleelaz",
+        )
         viewModelScope.launch(Dispatchers.IO) {
-            val placed = mutableListOf<String>()
+            val placedHost = mutableListOf<String>()
+            val placedHex = mutableListOf<String>()
             for (uri in uris) {
                 val name = queryDisplayName(a, uri) ?: continue
                 val lower = name.lowercase()
-                val isHexagonFile = (lower.startsWith("libsnpehtpv") && lower.endsWith("skel.so")) || lower.endsWith(".cat")
+                if (skip.any { lower.startsWith(it) }) continue
+                val kind = classifyRuntimeFile(a, uri, name)
+                val isDsp = kind == ElfKind.HEXAGON_DSP || lower.endsWith(".cat")
                 val dest = when {
-                    lower.startsWith("libcdsprpc") -> File(libDir, name)
-                    isHexagonFile -> File(hex, name)
+                    lower.startsWith("libcdsprpc") && !isDsp -> File(libDir, name)
+                    isDsp -> File(hex, name)
                     else -> File(rt, name)
                 }
                 try {
                     dest.parentFile?.mkdirs()
                     val input = a.contentResolver.openInputStream(uri) ?: continue
                     input.use { i -> dest.outputStream().use { o -> i.copyTo(o) } }
-                    if (isHexagonFile) {
-                        // 同时放一份到模型目录/hexagon（引擎 ADSP_LIBRARY_PATH 的首选候选）
-                        val modelHex = File(File(a.filesDir, "models"), "hexagon").apply { mkdirs() }
-                        dest.copyTo(File(modelHex, name), overwrite = true)
-                    }
-                    placed.add(name)
+                    if (isDsp) placedHex.add(name) else placedHost.add(name)
                 } catch (e: Exception) {
                     appendGtp("运行库导入失败 $name: ${e.message}")
                 }
             }
+            normalizeRuntimeLayout()
+            syncHexagonToModels(rt, a)
             stageFastRpcIfNeeded()
-            appendGtp("运行库导入 ${placed.size} 个: ${placed.joinToString()}")
+            appendGtp("运行库导入: 宿主 ${placedHost.size} 个 [${placedHost.joinToString()}], hexagon ${placedHex.size} 个 [${placedHex.joinToString()}]")
             refreshRuntimeStatus()
             appendGtp("运行库状态: ${_ui.value.runtimeStatus}")
         }
@@ -638,6 +775,22 @@ class DebugViewModel(app: Application) : AndroidViewModel(app) {
         sb.appendLine("最近 GTP 响应:")
         sb.appendLine(ui.lastGtpResponse.take(600).prependIndent("  "))
         sb.appendLine("运行库探测:")
+        val rtDir = runtimesDir()
+        val (hostCnt, hexCnt) = runtimeCounts()
+        val htp = htpVersion ?: 73
+        sb.appendLine("运行库目录: host=$hostCnt 个, runtimes/hexagon=$hexCnt 个, files/lib/libcdsprpc=" +
+            File(app.filesDir, "lib/libcdsprpc.so").exists())
+        sb.appendLine("运行库核心文件:")
+        for (rel in listOf(
+            "libSNPE.so", "libSnpeHtpV${htp}Stub.so", "libSnpeHtpPrepare.so",
+            "libQnnSystem.so", "libQnnHtp.so", "libQnnHtpV${htp}Stub.so", "libQnnHtpPrepare.so",
+            "libc++_shared.so", "libcalculator.so", "libhta_hexagon_runtime_snpe.so",
+            "hexagon/libSnpeHtpV${htp}Skel.so", "hexagon/libsnpehtpv${htp}.cat",
+            "hexagon/libQnnHtpV${htp}Skel.so", "hexagon/libqnnhtpv${htp}.cat",
+            "hexagon/libQnnHtpNetRunExtensions.so",
+        )) {
+            sb.appendLine("  - $rel: " + File(rtDir, rel).isFile)
+        }
         val appDirs = listOf(
             File(app.filesDir, "runtimes").absolutePath,
             File(app.filesDir, "runtimes/hexagon").absolutePath,

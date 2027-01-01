@@ -57,17 +57,24 @@ M0 已按技术方案 §3 落地核心接口（`EngineFacade` / `GtpSession` / `
    - App 启动时会自动扫描这两个目录下的 `*.bin.gz`。
 3. 打开 GoNPU → 调试页：顶部显示状态 / PID / SoC·HTP；模型卡会实时做包校验（后端、存根/真权重、
    是否可运行、是否需要 `gtpForceMaxNNSize` / `humanSLProfile`）。
-4. **运行库（重要）**：部分新机型（如 OnePlus 11 / Android 17）没有预装 `libSNPE.so` 与 SNPE skel
-   （只有 QNN 那套），走 DLC 路线会报 `SNPE dlopen(libSNPE.so): not found`。处理：
-   - PC 上解压 [`runtime.7z`](https://github.com/Fly143/katago-npu-android/releases/download/0.2.1/runtime.7z)，取：
-     `runtime/lib/arm64-v8a/` 下 `libSNPE.so`、`libSnpeHtpV73Stub.so`（换成你机型 HTP 版本）、`libc++_shared.so`；
-     `runtime/hexagon/v73/` 下 `libSnpeHtpV73Skel.so`、`libsnpehtpv73.cat`。
-   - 传到手机（如 `/sdcard/Download/`），调试页点「导入运行库(.so/.cat，可多选)」一次全选；
-     App 自动归位到 `files/runtimes/`、`files/runtimes/hexagon/`，并从 `/vendor/lib64` 复制
-     `libcdsprpc.so` 到 `files/lib/`。状态行变「运行库: 就绪（SNPE + HTP v73 skel）」即可启动。
-   - 为什么不做应用内解压：`runtime.7z` 使用了 7z 的 ARM64 BCJ 过滤器（0x0A），commons-compress
-     等纯 Java 解码器不支持；M0 先用「PC 解压 + SAF 导入」。TFLite/QNN 路线的
-     `libtensorflowlite.so` / `libQnnTFLiteDelegate.so` 也可用同一入口一起导入。
+4. **运行库（重要）**：部分新机型（如 OnePlus 11 / Android 17）没有预装 SNPE 那套库
+   （只有 QNN），而且只导 `libSNPE.so` + stub + skel 这几个文件会让 SNPE 2.51 去加载系统预装
+   的不同版本 QNN 库，在 Build 阶段报错 2009
+   （`QnnGraph_create() failed; QNN_COMMON_ERROR_LOADING_BINARIES`）。处理：
+   - PC 上把 [`runtime.7z`](https://github.com/Fly143/katago-npu-android/releases/download/0.2.1/runtime.7z)
+     解压出来（用 7-Zip；它用了 7z 的 ARM64 BCJ 过滤器，手机端纯 Java 解不了）。
+   - 把解压目录里的 `runtime/lib/arm64-v8a/` 与 `runtime/hexagon/v73/`（按你机型 HTP 版本选目录）
+     整个传到手机，如 `/sdcard/Download/runtime/`（含子目录）。
+   - 调试页点「导入运行库(全选 lib 与 hexagon 文件)」：
+     1. 进入 `lib/arm64-v8a`，全选里面的文件（约 50 个 `.so`）→ 确定；
+     2. 再点一次，进入 `hexagon/v73`，全选里面的文件（17 个 skel / cat / DSP 库）→ 确定。
+   - App 按 **ELF 架构**自动归位（不依赖文件名）：ELF64/AArch64 → `files/runtimes/`；
+     ELF32/QDSP6 与 `.cat` → `files/runtimes/hexagon/`，并镜像到 `models/hexagon/`；
+     同时从 `/vendor/lib64` 复制 `libcdsprpc.so` 到 `files/lib/`。
+     同名但架构不同的文件（如 `libQnnSystem.so` 两处都有）也能正确分开。
+   - 状态行变「运行库: 就绪（host 50 / hexagon 17 · HTP v73）」即可启动。
+   - 为什么必须导完整：`runtime.7z` 是一套版本一致（QAIRT 2.51）的库；只导几个文件时，SNPE
+     会从 `/vendor/lib64` 取到系统自带的不同版本 QNN/QnnSystem，混用会触发 2009。
 5. **崩溃自动记录**：应用闪退会把堆栈写入 `files/logs/last_crash.txt`，下次打开调试页顶部直接显示
    「上次崩溃记录」，可一键复制发给开发者。
 4. 点「启动」：首次加载 NPU 模型可能 1–2 分钟，页面会显示已等待秒数与提示；成功后状态变 Ready。
