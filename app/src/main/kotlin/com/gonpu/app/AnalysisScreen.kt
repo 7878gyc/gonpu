@@ -196,16 +196,16 @@ fun AnalysisScreen(vm: DebugViewModel, onOpenGame: () -> Unit) {
                 modifier = Modifier.padding(start = 8.dp),
             )
         }
-        // 实时 visits 小字（未分析/引擎未运行显示 —）
+        // 实时速度小字（visits/s；未分析/引擎未运行显示 —）
         Row(
             verticalAlignment = Alignment.CenterVertically,
             modifier = Modifier
                 .fillMaxWidth()
                 .padding(horizontal = 10.dp),
         ) {
-            val visits = ui.analyze?.rootVisits
+            val speed = ui.visitsPerSec
             Text(
-                "实时 visits " + (visits?.let { String.format(Locale.US, "%,d", it) } ?: "—"),
+                "实时速度 " + (speed?.let { String.format(Locale.US, "%,d", it) } ?: "—") + " visits/s",
                 fontSize = 10.sp,
                 color = TextMuted,
                 fontFamily = FontFamily.Monospace,

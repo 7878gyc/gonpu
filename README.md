@@ -17,7 +17,7 @@ Android NPU 引擎，arm64-v8a）。
 | M0 技术方案（EngineGateway） | ✅ [docs/TECH-M0-EngineGateway.md](docs/TECH-M0-EngineGateway.md) |
 | 工程骨架 + CI（本仓库起点） | ✅ Android 骨架（Kotlin + Compose）、`:engine` 纯 Kotlin 模块、GitHub Actions |
 | M0 实现（引擎接入层） | ✅ 代码完成：核心层 + **App 调试页**；🧪 部分真机核对已完成（2009/分析命令已修） |
-| M1 界面 | 🚧 第四版：**分析主页对齐 zhizi-web**：落子树节点图（多分支并行/长按删支）、扩展主线胜率图（100/50/0 刻度/渐变/点击跳转）、变化图双列候选卡片 + 棋盘 PV 预览；导航改为 `undo`/`play` 增量同步（不再重放整谱）；每节点独立缓存分析；SGF 导入导出（含带分析）、对弈、模型（含 HumanSL）、调试；待真机验证 |
+| M1 界面 | 🚧 第五版：分析主页对齐 zhizi-web（落子树节点图/扩展主线胜率图/变化图预览）+ 实时速度 visits/s + 模型页默认模型/自动调优(genconfig 每模型一份 cfg)/HumanSL；待真机验证 |
 
 产品定位、功能范围与验收标准见 PRD；M0 的目标与真机核对清单见技术方案 §13。
 
@@ -52,7 +52,7 @@ M0 已按技术方案 §3 落地核心接口（`EngineFacade` / `GtpSession` / `
 ┌ 顶部紧凑栏：AI 分析 · 引擎状态 · [停止/开始分析] · [对弈 →] ┐
 │                    棋盘（自适应居中）                      │
 │ 第 N 手 · 轮黑/白                              状态小字     │
-│ 实时 visits 1,234 · 黑胜率 52.3%（随分析刷新；未运行时显示 —） │
+│ 实时速度 1,234 visits/s · 黑胜率 52.3%（随分析刷新；未运行时显示 —） │
 ├ 底部面板（▤ 展开/收起）────────────────────────────────────┤
 │ Tab：棋局分析 | 落子树 | 胜率图 | 变化图 | 鹰眼分析        │
 │  · 落子树（zhizi MoveTree 节点图）：主线横向延伸，分支在下方 │
@@ -99,11 +99,18 @@ M0 已按技术方案 §3 落地核心接口（`EngineFacade` / `GtpSession` / `
 
 ### 模型页与 HumanSL
 
-1. 底栏「模型」：列出 `files/models` 里的模型包（`.bin.gz` + 同名 `.dlc`/`.tflite`），显示后端/存根/可运行/大小；
-   可「设为当前」「删除」「刷新」；「导入模型文件(可多选)」一次选中 `.bin.gz` 与同名加速文件。
-2. 当前模型若是 **HumanSL 人味模型（humanv0）**，页面会出现段位选择（`rank_20k…rank_9d`、`preaz_20k…preaz_9d`），
+1. 底栏「模型」：列出模型包（`.bin.gz` + 同名 `.dlc`/`.tflite`），显示后端/存根/可运行/大小/是否默认/调优状态；
+   支持「导入模型文件(可多选)」「刷新」「设为默认」「删除」。
+2. **默认模型**：「设为默认」会持久保存（SharedPreferences），下次打开 App 自动选中该模型并用它启动引擎；
+   模型卡显示「默认」标记；删除默认模型会清除该设置并回退到自动发现。
+3. **自动调优（genconfig）**：每个模型卡片有「自动调优」——调用引擎自带 `libkatago.so genconfig`
+   （30 visits 基准）生成 cfg，一个模型对应一份 `files/tuned/<模型>.cfg`：
+   - 调优前需停止引擎（独占 NPU）；调优过程实时显示 genconfig 日志，可取消（最长 15 分钟超时）；
+   - 调优结果按模型保存；启动该模型时自动与运行时必需项合并（日志/规则/贴目/模型约束由 App 接管，
+     `numSearchThreads`、`nnCacheSizePowerOfTwo`、`nnMutexPoolSizePowerOfTwo` 等性能项采用调优值）；
+   - 模型卡显示「已调优：线程 N · 缓存 2^M」，可「查看 cfg」「清除调优」（删除结果即回退默认配置）。
+4. **HumanSL 人味模型（humanv0）**：当前模型需要人味段位时出现段位选择（`rank_20k…rank_9d`、`preaz_20k…preaz_9d`），
    选择后写入 cfg 的 `humanSLProfile`；未选段位时点启动会被拦下并提示。
-   人味模型直接用 `-model humanv0.bin.gz` + `humanSLProfile` 跑（引擎支持单模型 HumanSL）。
 
 ### M0 调试页怎么用
 

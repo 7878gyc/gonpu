@@ -1,6 +1,7 @@
 package com.gonpu.app
 
 import android.app.Application
+import android.content.Context
 import android.net.Uri
 import android.os.Build
 import android.os.SystemClock
@@ -16,6 +17,9 @@ import com.gonpu.engine.analyze.AnalyzeSnapshot
 import com.gonpu.engine.config.ConfigWriter
 import com.gonpu.engine.coord.Coord
 import com.gonpu.engine.config.EngineSettings
+import com.gonpu.engine.config.GenConfigRequest
+import com.gonpu.engine.config.GenConfigResult
+import com.gonpu.engine.config.GenConfigRunner
 import com.gonpu.engine.config.Timeouts
 import com.gonpu.engine.env.ElfArch
 import com.gonpu.engine.env.ElfKind
@@ -39,6 +43,7 @@ import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import kotlin.math.roundToInt
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -68,6 +73,8 @@ data class DebugUiState(
     val engineLogs: List<String> = emptyList(),
     val analyzeFrames: Int = 0,
     val analyze: AnalyzeSnapshot? = null,
+    /** 实时分析速度（visits/s，按帧间 visits 增量平滑估算；未分析时为 null）。 */
+    val visitsPerSec: Int? = null,
     val lastAnalyzeEnd: String = "",
     val lastTerminal: String = "",
     val lastCrash: String? = null,
@@ -76,6 +83,11 @@ data class DebugUiState(
     val runtimeBusy: Boolean = false,
     val failureHint: String = "",
     val requiresHumanProfile: Boolean = false,
+    /** 模型调优（genconfig）状态。 */
+    val tuningModel: String = "",
+    val tuningRunning: Boolean = false,
+    val tuningLog: String = "",
+    val tuningMessage: String = "",
     val diagnostics: String? = null,
 )
 
@@ -101,6 +113,7 @@ data class GameUiState(
 
 /** 分析流请求的候选数（zhizi-web 变化图展示前 15 个选点）。 */
 private const val ANALYSIS_MAX_MOVES = 15
+private const val PREF_DEFAULT_MODEL = "default_model"
 
 /** 变化预览的一颗子（半透明叠加在棋盘上，不写入棋谱）。 */
 data class VariationStone(val x: Int, val y: Int, val color: Int, val number: Int)
@@ -149,6 +162,9 @@ data class ModelEntry(
     val requiresForceMaxNNSize: Boolean,
     val backend: String,
     val totalBytes: Long,
+    val isDefault: Boolean = false,
+    val hasTuned: Boolean = false,
+    val tunedSummary: String = "",
 )
 
 /**
@@ -210,6 +226,22 @@ class DebugViewModel(app: Application) : AndroidViewModel(app) {
     private val _models = MutableStateFlow<List<ModelEntry>>(emptyList())
     val models: StateFlow<List<ModelEntry>> = _models
 
+    private val prefs = app.getSharedPreferences("gonpu", Context.MODE_PRIVATE)
+
+    // ---- 实时速度（visits/s）----
+    @Volatile
+    private var lastAnalyzeVisits: Int = -1
+    @Volatile
+    private var lastAnalyzeAtMs: Long = 0L
+    @Volatile
+    private var smoothedSpeed: Float = 0f
+
+    // ---- 调优（genconfig）----
+    @Volatile
+    private var tuneRunning = false
+    @Volatile
+    private var tuneCancel = false
+
     private val htpVersion: Int?
 
     init {
@@ -223,7 +255,12 @@ class DebugViewModel(app: Application) : AndroidViewModel(app) {
             socSummary = "${hardware.ifBlank { "SoC 未知" }} · " +
                 (htpVersion?.let { "HTP v$it" } ?: "HTP 未知"),
         )
-        autoDetectModel()
+        val savedDefault = prefs.getString(PREF_DEFAULT_MODEL, null)
+        if (savedDefault != null && File(savedDefault).isFile) {
+            _ui.update { it.copy(modelPath = savedDefault) }
+        } else {
+            autoDetectModel()
+        }
         readLastCrash()
         refreshModelSummary()
         refreshRuntimeStatus()
@@ -270,6 +307,7 @@ class DebugViewModel(app: Application) : AndroidViewModel(app) {
         }
         syncedNodeId = -1
         analysisTargetNodeId = -1
+        resetAnalyzeSpeed()
         viewModelScope.launch(Dispatchers.IO) {
             try {
                 stageFastRpcIfNeeded()
@@ -662,6 +700,7 @@ class DebugViewModel(app: Application) : AndroidViewModel(app) {
         // 每步思考上限：用 absolute 重置该方时钟（否则引擎用默认 1s+5×5s 的回落时限）
         f.request("kata-time_settings absolute $sec")
         _ui.update { it.copy(analyzeFrames = 0, analyze = null, lastAnalyzeEnd = "") }
+        resetAnalyzeSpeed()
         val gen = gameGeneration
         val ok = try {
             f.startSearch(aiColor.gtp, intervalMs = 100, maxMoves = 5) { end ->
@@ -835,6 +874,41 @@ class DebugViewModel(app: Application) : AndroidViewModel(app) {
     /** 停留在「分析」页签期间引擎变成 Ready：仅在尚未同步过（首启/异常恢复）时重同步。 */
     fun onAnalysisEngineReady() {
         if (analysisActive && !analysisSyncedOnce) onAnalysisTabEnter()
+    }
+
+    /** 由帧间 visits 增量估算实时速度（visits/s），带指数平滑；2 秒无增长视为 0。 */
+    private fun computeAnalyzeSpeed(snap: AnalyzeSnapshot): Int? {
+        val v = snap.rootVisits ?: return _ui.value.visitsPerSec
+        val t = snap.updatedAtMs
+        if (t <= 0L) return _ui.value.visitsPerSec
+        val pv = lastAnalyzeVisits
+        val pt = lastAnalyzeAtMs
+        if (pv < 0 || pt <= 0L) {
+            lastAnalyzeVisits = v
+            lastAnalyzeAtMs = t
+            return _ui.value.visitsPerSec
+        }
+        if (v > pv && t > pt) {
+            val inst = (v - pv) * 1000f / (t - pt).toFloat()
+            smoothedSpeed = if (smoothedSpeed <= 0f) inst else smoothedSpeed * 0.55f + inst * 0.45f
+            lastAnalyzeVisits = v
+            lastAnalyzeAtMs = t
+            return smoothedSpeed.roundToInt().coerceAtLeast(0)
+        }
+        if (t - lastAnalyzeAtMs > 2000L) {
+            smoothedSpeed = 0f
+            lastAnalyzeVisits = v
+            lastAnalyzeAtMs = t
+            return 0
+        }
+        return _ui.value.visitsPerSec
+    }
+
+    private fun resetAnalyzeSpeed() {
+        lastAnalyzeVisits = -1
+        lastAnalyzeAtMs = 0L
+        smoothedSpeed = 0f
+        if (_ui.value.visitsPerSec != null) _ui.update { it.copy(visitsPerSec = null) }
     }
 
     private fun currentTreeId(): Int = synchronized(treeLock) { tree.currentId }
@@ -1154,6 +1228,7 @@ class DebugViewModel(app: Application) : AndroidViewModel(app) {
         val target = currentTreeId()
         analysisTargetNodeId = target
         lastRecordMs = 0
+        resetAnalyzeSpeed()
         if (!a.analyzeOn) {
             _analysis.update { it.copy(status = "分析已关闭") }
             return
@@ -1322,6 +1397,7 @@ class DebugViewModel(app: Application) : AndroidViewModel(app) {
             a.getExternalFilesDir(null)?.let { File(it, "models") },
         )
         val cur = _ui.value.modelPath
+        val defaultPath = prefs.getString(PREF_DEFAULT_MODEL, null)
         val out = mutableListOf<ModelEntry>()
         for (dir in dirs) {
             val files = dir.listFiles()?.filter { it.isFile } ?: continue
@@ -1356,6 +1432,9 @@ class DebugViewModel(app: Application) : AndroidViewModel(app) {
                                 requiresForceMaxNNSize = p.requiresForceMaxNNSize,
                                 backend = p.backend.name,
                                 totalBytes = total,
+                                isDefault = stub.absolutePath == defaultPath,
+                                hasTuned = tunedSummaryOf(base) != null,
+                                tunedSummary = tunedSummaryOf(base).orEmpty(),
                             ),
                         )
                     }
@@ -1371,6 +1450,9 @@ class DebugViewModel(app: Application) : AndroidViewModel(app) {
                                 requiresForceMaxNNSize = false,
                                 backend = "-",
                                 totalBytes = total,
+                                isDefault = stub.absolutePath == defaultPath,
+                                hasTuned = tunedSummaryOf(base) != null,
+                                tunedSummary = tunedSummaryOf(base).orEmpty(),
                             ),
                         )
                     }
@@ -1378,6 +1460,171 @@ class DebugViewModel(app: Application) : AndroidViewModel(app) {
             }
         }
         _models.value = out.sortedBy { it.baseName.lowercase() }
+    }
+
+    /** 设为默认模型（持久化；下次启动/切回 App 自动选中，启动引擎使用它）。 */
+    fun setDefaultModel(stubPath: String) {
+        val model = File(stubPath)
+        if (!model.isFile) {
+            _ui.update { it.copy(storageHint = "模型文件不存在：$stubPath") }
+            refreshModels()
+            return
+        }
+        prefs.edit().putString(PREF_DEFAULT_MODEL, model.absolutePath).apply()
+        _ui.update {
+            it.copy(
+                modelPath = model.absolutePath,
+                storageHint = "已设为默认模型（启动引擎时使用）；若引擎正在运行，请重新启动引擎生效",
+            )
+        }
+        refreshModelSummary()
+        refreshModels()
+    }
+
+    // ---- 模型调优（genconfig）----
+
+    private fun tunedCfgFile(baseName: String): File {
+        val safe = baseName.replace(Regex("[^A-Za-z0-9._-]"), "_").take(120).ifEmpty { "model" }
+        return File(File(getApplication<Application>().filesDir, "tuned"), "$safe.cfg")
+    }
+
+    private fun readTunedCfg(baseName: String): String? {
+        val f = tunedCfgFile(baseName)
+        if (!f.isFile) return null
+        return runCatching { f.readText() }.getOrNull()
+    }
+
+    /** 供模型页「查看」弹窗读取调优 cfg 文本。 */
+    fun tunedCfgText(baseName: String): String? = readTunedCfg(baseName)
+
+    private fun tunedSummaryOf(baseName: String): String? {
+        val text = readTunedCfg(baseName) ?: return null
+        fun value(key: String): String? = text.lineSequence()
+            .map { it.trim() }
+            .firstOrNull { l ->
+                !l.startsWith("#") && l.startsWith(key) &&
+                    l.substring(key.length).trimStart().startsWith("=")
+            }
+            ?.substringAfter("=")
+            ?.substringBefore("#")
+            ?.trim()
+        val threads = value("numSearchThreads")
+        val cache = value("nnCacheSizePowerOfTwo")
+        val sb = StringBuilder()
+        if (threads != null) sb.append("线程 $threads")
+        if (cache != null) {
+            if (sb.isNotEmpty()) sb.append(" · ")
+            sb.append("缓存 2^$cache")
+        }
+        if (sb.isEmpty()) sb.append("已生成 cfg")
+        return "已调优：$sb"
+    }
+
+    /**
+     * 调用引擎自带 `genconfig` 为指定模型生成调优 cfg（每模型一份，保存在 files/tuned/<模型>.cfg）。
+     * 调优期间不能运行引擎（同一时间只能有一个进程使用 NPU）。
+     */
+    fun tuneModel(baseName: String, stubPath: String) {
+        if (_ui.value.tuningRunning || tuneRunning) return
+        val a = getApplication<Application>()
+        val stub = File(stubPath)
+        if (!stub.isFile) {
+            _ui.update { it.copy(tuningMessage = "模型文件不存在：$stubPath") }
+            return
+        }
+        val f = facade
+        if (f != null && engineAlive(f.state)) {
+            _ui.update { it.copy(tuningMessage = "调优需要独占 NPU：请先停止引擎后再试") }
+            return
+        }
+        tuneRunning = true
+        tuneCancel = false
+        val modelDir = stub.parentFile ?: File(a.filesDir, "models")
+        val nativeLib = a.applicationInfo.nativeLibraryDir
+        val out = tunedCfgFile(baseName)
+        val logBuf = StringBuilder()
+        var lastUi = 0L
+        _ui.update {
+            it.copy(
+                tuningRunning = true,
+                tuningModel = baseName,
+                tuningMessage = "正在启动 genconfig…",
+                tuningLog = "",
+            )
+        }
+        viewModelScope.launch(Dispatchers.IO) {
+            try {
+                normalizeRuntimeLayout()
+                stageHexagonForModel(modelDir)
+                val env = buildEngineEnv(modelDir)
+                val res = GenConfigRunner.run(
+                    GenConfigRequest(
+                        enginePath = File(nativeLib, "libkatago.so").absolutePath,
+                        modelPath = stub.absolutePath,
+                        outputPath = out.absolutePath,
+                        workDir = modelDir.absolutePath,
+                        env = env,
+                        tuningVisits = 30,
+                        timeoutMs = 900_000L,
+                    ),
+                    onLog = { line ->
+                        synchronized(logBuf) {
+                            if (logBuf.isNotEmpty()) logBuf.append('\n')
+                            logBuf.append(line)
+                            if (logBuf.length > 12_000) logBuf.delete(0, logBuf.length - 12_000)
+                        }
+                        val now = SystemClock.elapsedRealtime()
+                        if (now - lastUi > 300L) {
+                            lastUi = now
+                            val tail = synchronized(logBuf) { logBuf.toString() }
+                            _ui.update { it.copy(tuningLog = tail) }
+                        }
+                    },
+                    isCancelled = { tuneCancel },
+                )
+                val finalLog = synchronized(logBuf) { logBuf.toString() }
+                when (res) {
+                    is GenConfigResult.Success -> {
+                        val summary = tunedSummaryOf(baseName) ?: "已生成 cfg"
+                        _ui.update {
+                            it.copy(
+                                tuningRunning = false,
+                                tuningLog = finalLog,
+                                tuningMessage = "调优完成：$summary（下次启动该模型生效）",
+                            )
+                        }
+                        refreshModels()
+                    }
+                    is GenConfigResult.Failed -> {
+                        _ui.update {
+                            it.copy(
+                                tuningRunning = false,
+                                tuningLog = finalLog,
+                                tuningMessage = "调优失败：${res.message}",
+                            )
+                        }
+                    }
+                }
+            } catch (e: Exception) {
+                _ui.update {
+                    it.copy(tuningRunning = false, tuningMessage = "调优异常：${e.message}")
+                }
+            } finally {
+                tuneRunning = false
+                tuneCancel = false
+            }
+        }
+    }
+
+    fun cancelTune() {
+        tuneCancel = true
+    }
+
+    fun clearTunedCfg(baseName: String) {
+        val f = tunedCfgFile(baseName)
+        if (f.isFile) f.delete()
+        _ui.update { it.copy(tuningMessage = "已清除 $baseName 的调优结果（下次启动使用默认配置）") }
+        refreshModels()
     }
 
     fun selectModel(stubPath: String) {
@@ -1405,7 +1652,22 @@ class DebugViewModel(app: Application) : AndroidViewModel(app) {
             val f = File(dir, baseName + ext)
             if (f.isFile) runCatching { f.delete() }
         }
-        _ui.update { it.copy(storageHint = "已删除模型 $baseName") }
+        val tunedDeleted = runCatching { tunedCfgFile(baseName).delete() }.getOrDefault(false)
+        if (prefs.getString(PREF_DEFAULT_MODEL, null) == stubPath) {
+            prefs.edit().remove(PREF_DEFAULT_MODEL).apply()
+        }
+        val wasCurrent = _ui.value.modelPath == stub.absolutePath
+        if (wasCurrent) {
+            _ui.update { it.copy(modelPath = "") }
+            autoDetectModel()
+        }
+        _ui.update {
+            it.copy(
+                storageHint = "已删除模型 $baseName" +
+                    (if (tunedDeleted) "（含调优 cfg）" else "") +
+                    (if (wasCurrent) "；已切换到自动发现的模型" else ""),
+            )
+        }
         refreshModels()
         refreshModelSummary()
     }
@@ -1537,7 +1799,13 @@ class DebugViewModel(app: Application) : AndroidViewModel(app) {
                     // 引擎不在运行/正在加载时清掉实时分析快照，避免残留胜率/候选/visits 与"分析中"
                     analyze = if (alive) it.analyze else null,
                     analyzeFrames = if (alive) it.analyzeFrames else 0,
+                    visitsPerSec = if (alive) it.visitsPerSec else null,
                 )
+            }
+            if (!alive) {
+                lastAnalyzeVisits = -1
+                lastAnalyzeAtMs = 0L
+                smoothedSpeed = 0f
             }
             // 同步分析页/对弈页的状态文案（未启动/加载中/已停止/失败时不再显示"分析中"）
             when (st) {
@@ -1573,12 +1841,19 @@ class DebugViewModel(app: Application) : AndroidViewModel(app) {
             // 分析页签下：只接受属于当前节点的帧；对弈页签（搜索/分析）照旧刷新
             val stale = analysisActive && analysisTargetNodeId >= 0 && analysisTargetNodeId != currentTreeId()
             if (!stale) {
-                _ui.update { it.copy(analyze = snap, analyzeFrames = it.analyzeFrames + 1) }
+                val speed = computeAnalyzeSpeed(snap)
+                _ui.update {
+                    it.copy(
+                        analyze = snap,
+                        analyzeFrames = it.analyzeFrames + 1,
+                        visitsPerSec = speed,
+                    )
+                }
                 if (analysisActive) recordAnalysisSnapshot(snap)
             }
         }
         f.onAnalyzeEnd = { end ->
-            _ui.update { it.copy(lastAnalyzeEnd = describeEnd(end)) }
+            _ui.update { it.copy(lastAnalyzeEnd = describeEnd(end), visitsPerSec = 0) }
             refreshLogs()
         }
         facade = f
@@ -1716,26 +1991,9 @@ class DebugViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    private fun buildSpec(): EngineLaunchSpec {
+    /** 引擎（gtp / genconfig）共用的子进程环境：运行库搜索路径 + hexagon 目录。 */
+    private fun buildEngineEnv(modelDir: File): Map<String, String> {
         val app = getApplication<Application>()
-        val ui = _ui.value
-        val model = File(ui.modelPath.trim()).absoluteFile
-        val modelDir = model.parentFile ?: app.filesDir
-        val cfg = File(app.filesDir, "engine/gtp.cfg")
-        val logDir = File(app.filesDir, "logs/engine")
-        logDir.mkdirs()
-        normalizeRuntimeLayout()
-        stageHexagonForModel(modelDir)
-
-        ConfigWriter.write(
-            EngineSettings(
-                logDir = logDir.absolutePath,
-                forceMaxNNSize = ui.forceMaxNn,
-                humanProfile = ui.humanProfile.trim().ifEmpty { null },
-            ),
-            cfg,
-        )
-
         val nativeLib = app.applicationInfo.nativeLibraryDir
         val runtimes = File(app.filesDir, "runtimes")
         val libDir = File(app.filesDir, "lib")
@@ -1773,6 +2031,34 @@ class DebugViewModel(app: Application) : AndroidViewModel(app) {
         if (hexDir.isDirectory && hexDir.listFiles()?.isNotEmpty() == true) {
             env["KATAGO_HEXAGON_DIR"] = hexDir.absolutePath
         }
+        return env
+    }
+
+    private fun buildSpec(): EngineLaunchSpec {
+        val app = getApplication<Application>()
+        val ui = _ui.value
+        val model = File(ui.modelPath.trim()).absoluteFile
+        val modelDir = model.parentFile ?: app.filesDir
+        val cfg = File(app.filesDir, "engine/gtp.cfg")
+        val logDir = File(app.filesDir, "logs/engine")
+        logDir.mkdirs()
+        normalizeRuntimeLayout()
+        stageHexagonForModel(modelDir)
+
+        val baseName = model.name.removeSuffix(".bin.gz")
+        val tunedText = readTunedCfg(baseName)
+        ConfigWriter.write(
+            EngineSettings(
+                logDir = logDir.absolutePath,
+                forceMaxNNSize = ui.forceMaxNn,
+                humanProfile = ui.humanProfile.trim().ifEmpty { null },
+            ),
+            cfg,
+            tunedCfg = tunedText,
+        )
+
+        val nativeLib = app.applicationInfo.nativeLibraryDir
+        val env = buildEngineEnv(modelDir)
 
         return EngineLaunchSpec(
             enginePath = File(nativeLib, "libkatago.so").absolutePath,
@@ -2110,6 +2396,12 @@ class DebugViewModel(app: Application) : AndroidViewModel(app) {
         sb.appendLine("模型: ${ui.modelPath}")
         sb.appendLine("模型判定: ${ui.modelSummary}")
         sb.appendLine("配置到引擎的选项: forceMaxNNSize=${ui.forceMaxNn} humanProfile=${ui.humanProfile.ifBlank { "-" }} fastTimeouts=${ui.fastTimeouts}")
+        val tunedInfo = run {
+            val b = File(ui.modelPath).name.removeSuffix(".bin.gz")
+            tunedSummaryOf(b) ?: "无（使用默认性能配置）"
+        }
+        sb.appendLine("模型调优(genconfig): $tunedInfo")
+        prefs.getString(PREF_DEFAULT_MODEL, null)?.let { sb.appendLine("默认模型: $it") }
         sb.appendLine("分析: frames=${ui.analyzeFrames} lastEnd=${ui.lastAnalyzeEnd} terminal=${ui.lastTerminal}")
         sb.appendLine("运行库状态: ${ui.runtimeStatus} · ${missingRuntimeSummary()}")
         sb.appendLine("失败提示: ${ui.failureHint.ifEmpty { "-" }}")
