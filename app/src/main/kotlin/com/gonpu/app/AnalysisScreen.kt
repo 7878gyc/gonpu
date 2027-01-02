@@ -182,13 +182,45 @@ fun AnalysisScreen(vm: DebugViewModel, onOpenGame: () -> Unit) {
             )
             Spacer(Modifier.weight(1f))
             Text(
-                a.status.ifEmpty { if (a.analyzeOn) "分析中…" else "分析已关闭" },
+                a.status.ifEmpty {
+                    when {
+                        !engineAlive -> "引擎未就绪"
+                        !a.analyzeOn -> "分析已关闭"
+                        else -> "分析中…"
+                    }
+                },
                 fontSize = 10.sp,
                 color = TextMuted,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
                 modifier = Modifier.padding(start = 8.dp),
             )
+        }
+        // 实时 visits 小字（未分析/引擎未运行显示 —）
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 10.dp),
+        ) {
+            val visits = ui.analyze?.rootVisits
+            Text(
+                "实时 visits " + (visits?.let { String.format(Locale.US, "%,d", it) } ?: "—"),
+                fontSize = 10.sp,
+                color = TextMuted,
+                fontFamily = FontFamily.Monospace,
+            )
+            if (ui.analyze?.root != null) {
+                Spacer(Modifier.width(8.dp))
+                val stmWin = ui.analyze?.rootWinrate
+                val blackWin = stmWin?.let { if (a.toMove == 1) it else 1f - it }
+                Text(
+                    "黑胜率 " + (blackWin?.let { String.format(Locale.US, "%.1f%%", it * 100f) } ?: "—"),
+                    fontSize = 10.sp,
+                    color = TextMuted,
+                    fontFamily = FontFamily.Monospace,
+                )
+            }
         }
 
         // ---- 底部面板（Tab 栏 + 内容，可收起） ----

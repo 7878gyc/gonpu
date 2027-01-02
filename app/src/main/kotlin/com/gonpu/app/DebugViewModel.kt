@@ -798,9 +798,10 @@ class DebugViewModel(app: Application) : AndroidViewModel(app) {
         analysisSyncJob = viewModelScope.launch(Dispatchers.IO) {
             analysisMutex.withLock {
                 if (!analysisActive) return@withLock
-                val f = facade ?: return@withLock
-                if (!engineAlive(f.state)) {
-                    _analysis.update { it.copy(status = "引擎未就绪：请先点「启动引擎」") }
+                val f = facade
+                if (f == null || !engineAlive(f.state)) {
+                    _ui.update { it.copy(analyze = null, analyzeFrames = 0) }
+                    _analysis.update { it.copy(status = notReadyMessage()) }
                     return@withLock
                 }
                 stopActiveLocked(f)
@@ -837,6 +838,18 @@ class DebugViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     private fun currentTreeId(): Int = synchronized(treeLock) { tree.currentId }
+
+    /** 引擎当前不可用时的准确提示（不再让界面误显示"分析中"）。 */
+    private fun notReadyMessage(): String {
+        val f = facade ?: return "引擎未启动：请先点「启动引擎」"
+        return when (val st = f.state) {
+            is EngineState.Failed -> "引擎启动失败：${st.kind}"
+            is EngineState.Launching, is EngineState.Warming -> "引擎启动中…"
+            is EngineState.Stopped -> "引擎已停止"
+            EngineState.Unconfigured -> "引擎未启动：请先点「启动引擎」"
+            else -> "引擎未就绪：请先点「启动引擎」"
+        }
+    }
 
     /** 点击棋盘落子（play 指令；默认黑白交替，可切手动颜色）。 */
     fun onAnalysisTap(x: Int, y: Int) {
@@ -879,9 +892,9 @@ class DebugViewModel(app: Application) : AndroidViewModel(app) {
         analysisSyncJob = viewModelScope.launch(Dispatchers.IO) {
             analysisMutex.withLock {
                 if (!analysisActive) return@withLock
-                val f = facade ?: return@withLock
-                if (!engineAlive(f.state)) {
-                    _analysis.update { it.copy(status = "引擎未就绪：请先点「启动引擎」") }
+                val f = facade
+                if (f == null || !engineAlive(f.state)) {
+                    _analysis.update { it.copy(status = notReadyMessage()) }
                     return@withLock
                 }
                 stopActiveLocked(f)
@@ -931,9 +944,9 @@ class DebugViewModel(app: Application) : AndroidViewModel(app) {
         analysisSyncJob = viewModelScope.launch(Dispatchers.IO) {
             analysisMutex.withLock {
                 if (!analysisActive) return@withLock
-                val f = facade ?: return@withLock
-                if (!engineAlive(f.state)) {
-                    _analysis.update { it.copy(status = "引擎未就绪") }
+                val f = facade
+                if (f == null || !engineAlive(f.state)) {
+                    _analysis.update { it.copy(status = notReadyMessage()) }
                     return@withLock
                 }
                 stopActiveLocked(f)
@@ -1028,8 +1041,11 @@ class DebugViewModel(app: Application) : AndroidViewModel(app) {
         val on = _analysis.value.analyzeOn
         viewModelScope.launch(Dispatchers.IO) {
             analysisMutex.withLock {
-                val f = facade ?: return@withLock
-                if (!engineAlive(f.state)) return@withLock
+                val f = facade
+                if (f == null || !engineAlive(f.state)) {
+                    _analysis.update { it.copy(status = notReadyMessage()) }
+                    return@withLock
+                }
                 if (on) {
                     if (!syncEngineToNodeLocked(f, currentTreeId())) return@withLock
                     startAnalyzeAtCurrentLocked(f)
@@ -1512,7 +1528,40 @@ class DebugViewModel(app: Application) : AndroidViewModel(app) {
                     hint += "（本机检测：${missingRuntimeSummary()}）"
                 }
             }
-            _ui.update { it.copy(state = st, pid = f.pid, failureHint = hint) }
+            val alive = st is EngineState.Ready || st is EngineState.Analyzing || st is EngineState.Searching
+            _ui.update {
+                it.copy(
+                    state = st,
+                    pid = f.pid,
+                    failureHint = hint,
+                    // 引擎不在运行/正在加载时清掉实时分析快照，避免残留胜率/候选/visits 与"分析中"
+                    analyze = if (alive) it.analyze else null,
+                    analyzeFrames = if (alive) it.analyzeFrames else 0,
+                )
+            }
+            // 同步分析页/对弈页的状态文案（未启动/加载中/已停止/失败时不再显示"分析中"）
+            when (st) {
+                is EngineState.Launching, is EngineState.Warming -> _analysis.update {
+                    if (analysisActive) it.copy(status = "引擎启动中…") else it
+                }
+                is EngineState.Failed -> {
+                    _analysis.update {
+                        if (analysisActive) it.copy(status = "引擎启动失败：${st.kind}") else it
+                    }
+                    _game.update {
+                        if (it.aiThinking) it.copy(aiThinking = false, status = "引擎异常，请重新启动引擎") else it
+                    }
+                }
+                is EngineState.Stopped -> {
+                    _analysis.update {
+                        if (analysisActive) it.copy(status = "引擎已停止") else it
+                    }
+                    _game.update {
+                        if (it.aiThinking) it.copy(aiThinking = false, status = "引擎已停止") else it
+                    }
+                }
+                else -> {}
+            }
             refreshLogs()
             if (st is EngineState.Ready && needsResync) {
                 needsResync = false
