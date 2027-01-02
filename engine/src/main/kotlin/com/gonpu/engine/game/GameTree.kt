@@ -17,6 +17,30 @@ data class TreeRow(
     val hasBranch: Boolean,
 )
 
+/** 落子树图形布局节点（坐标单位为 dp 数值，UI 按密度缩放；算法与 zhizi-web MoveTree 一致）。 */
+data class TreeLayoutNode(
+    val id: Int,
+    val x: Float,
+    val y: Float,
+    val parentId: Int,
+    val branchIndex: Int,
+    val moveNumber: Int,
+    val color: Stone,
+    val vertex: String,
+    val isCurrent: Boolean,
+    val isMainBranch: Boolean,
+    val isOnCurrentPath: Boolean,
+)
+
+data class TreeLayoutEdge(val fromId: Int, val toId: Int, val isMainBranch: Boolean)
+
+data class TreeLayout(
+    val nodes: List<TreeLayoutNode>,
+    val edges: List<TreeLayoutEdge>,
+    val width: Float,
+    val height: Float,
+)
+
 /** 某节点上记录的一次分析快照（行棋方视角；导出 SGF 的 LZ/WV/DM 用）。 */
 data class NodeAnalysis(
     val winrateStm: Float? = null,
@@ -230,14 +254,101 @@ class GameTree {
     }
 
     /** 删除当前节点及其子树（root 不可删）。 */
-    fun deleteCurrent(): Boolean {
-        val cur = currentNode()
-        if (cur.parent < 0) return false
-        val parent = get(cur.parent)
-        parent.children.remove(currentId)
-        removeSubtree(cur.id)
-        currentId = parent.id
+    fun deleteCurrent(): Boolean = deleteNode(currentId)
+
+    /** 删除任意节点及其子树（root 不可删）；若当前节点在被删子树内，回到其父节点。 */
+    fun deleteNode(id: Int): Boolean {
+        if (id == 0) return false
+        val n = nodeMap[id] ?: return false
+        val parentId = n.parent
+        if (parentId < 0) return false
+        val parent = get(parentId)
+        if (isInSubtree(currentId, id)) currentId = parentId
+        parent.children.remove(id)
+        removeSubtree(id)
         return true
+    }
+
+    private fun isInSubtree(nodeId: Int, rootId: Int): Boolean {
+        var cur: Int? = nodeId
+        while (cur != null && cur >= 0) {
+            if (cur == rootId) return true
+            cur = nodeMap[cur]?.parent
+        }
+        return false
+    }
+
+    /** 节点是否仍存在（用于判断引擎当前同步的节点是否已被删除）。 */
+    fun contains(id: Int): Boolean = nodeMap.containsKey(id)
+
+    /**
+     * 当前这条线：root → 当前节点，再沿当前节点的首选子节点一直走到叶子。
+     * 胜率曲线用它（与 zhizi-web getExtendedLine 一致），点击曲线可跳回任意节点。
+     */
+    fun extendedLineIds(): List<Int> {
+        val out = pathIds(currentId).toMutableList()
+        if (out.isEmpty()) return out
+        var cur = out.last()
+        while (true) {
+            val c = get(cur).children.firstOrNull() ?: break
+            out.add(c)
+            cur = c
+        }
+        return out
+    }
+
+    /**
+     * 落子树图形布局（对照 zhizi-web MoveTree）：
+     * 主线沿同一行向右延伸，其他分支在下方另起一行（虚线连接）；
+     * 返回节点坐标、连线与画布尺寸。
+     */
+    fun layout(): TreeLayout {
+        val nodes = ArrayList<TreeLayoutNode>()
+        val edges = ArrayList<TreeLayoutEdge>()
+        val path = pathIds(currentId).toHashSet()
+        var maxX = 0f
+        var maxY = 0f
+
+        fun place(id: Int, x: Float, y: Float, branchIdx: Int, depth: Int) {
+            val n = get(id)
+            nodes.add(
+                TreeLayoutNode(
+                    id = id,
+                    x = x,
+                    y = y,
+                    parentId = n.parent,
+                    branchIndex = branchIdx,
+                    moveNumber = depth,
+                    color = n.color,
+                    vertex = n.vertex,
+                    isCurrent = id == currentId,
+                    isMainBranch = branchIdx == 0,
+                    isOnCurrentPath = id in path,
+                ),
+            )
+            if (x > maxX) maxX = x
+            if (y > maxY) maxY = y
+
+            val kids = n.children
+            if (kids.isEmpty()) return
+            // 主线延续在同一行
+            edges.add(TreeLayoutEdge(id, kids[0], true))
+            place(kids[0], x + H_GAP, y, 0, depth + 1)
+            // 其他分支在下方另起一行
+            for (i in 1 until kids.size) {
+                val branchY = maxY + V_GAP + NODE_RADIUS
+                edges.add(TreeLayoutEdge(id, kids[i], false))
+                place(kids[i], x + H_GAP, branchY, i, depth + 1)
+            }
+        }
+
+        place(0, PADDING + NODE_RADIUS, PADDING + NODE_RADIUS, 0, 0)
+        return TreeLayout(
+            nodes = nodes,
+            edges = edges,
+            width = maxX + NODE_RADIUS + PADDING,
+            height = maxY + NODE_RADIUS + PADDING,
+        )
     }
 
     private fun removeSubtree(id: Int) {
@@ -271,6 +382,13 @@ class GameTree {
     // ------------------------------------------------------------ SGF 导出
 
     companion object {
+        /** 落子树布局常量（dp 数值，与 zhizi-web MoveTree 一致）。 */
+        const val NODE_RADIUS: Float = 14f
+        const val H_GAP: Float = 40f
+        const val V_GAP: Float = 36f
+        const val PADDING: Float = 20f
+
+
         fun fromSgf(text: String): GameTree {
             val tree = GameTree()
             val first = SgfCodec.parseFirstTree(text) ?: return tree

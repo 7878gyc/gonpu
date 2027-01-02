@@ -165,4 +165,88 @@ class GameTreeTest {
         assertEquals(1, t.nodeCount())
         assertFalse(t.deleteCurrent()) // root 不可删
     }
+
+    @Test
+    fun layoutPutsMainLineOnOneRowAndSiblingsBelow() {
+        val t = GameTree()
+        t.playAt("Q16")   // node 1 主线
+        t.playAt("D4")    // node 2 主线
+        t.undo()
+        t.playAt("Q4")    // node 3 分支（挂在 Q16 下）
+        val lay = t.layout()
+        // root + 3 nodes
+        assertEquals(4, lay.nodes.size)
+        val root = lay.nodes.first { it.id == 0 }
+        val n1 = lay.nodes.first { it.moveNumber == 1 }
+        val n2 = lay.nodes.first { it.vertex == "D4" }
+        val n3 = lay.nodes.first { it.vertex == "Q4" }
+        // 主线 y 相同，x 递增 40
+        assertEquals(root.y, n1.y, 0.01f)
+        assertEquals(n1.y, n2.y, 0.01f)
+        assertEquals(34f + 40f, n1.x, 0.01f)
+        assertEquals(34f + 80f, n2.x, 0.01f)
+        // 分支 n3 在下方（y = 主线 y + V_GAP + RADIUS = 84），与主线同 x
+        assertEquals(84f, n3.y, 0.01f)
+        assertEquals(n2.x, n3.x, 0.01f)
+        // 主线边 / 分支边
+        val mainEdge = lay.edges.first { it.toId == n1.id }
+        assertTrue(mainEdge.isMainBranch)
+        val branchEdge = lay.edges.first { it.toId == n3.id }
+        assertFalse(branchEdge.isMainBranch)
+        // 当前在 n3
+        assertTrue(n3.isCurrent)
+        assertTrue(n3.isOnCurrentPath)
+        assertFalse(n2.isOnCurrentPath)
+        // 画布尺寸包含所有节点 + 半径 + padding
+        assertEquals(n3.x + 14f + 20f, lay.width, 0.01f)
+        assertEquals(n3.y + 14f + 20f, lay.height, 0.01f)
+    }
+
+    @Test
+    fun extendedLineFollowsMainLineToLeafFromCurrentBranch() {
+        val t = GameTree()
+        t.playAt("Q16")
+        t.playAt("D4")
+        t.undo()
+        t.playAt("Q4") // Q4 是 Q16 下的第二个分支
+        val line = t.extendedLineIds()
+        // root -> Q16 -> Q4（当前，叶子）
+        assertEquals(3, line.size)
+        assertEquals(0, line[0])
+        assertEquals("Q4", t.get(line[2]).vertex)
+        // 在主线分支 D4 下补一手 C3，回到 Q16 时扩展线应沿首选子节点 D4 → C3
+        val q16 = 1
+        val d4 = t.get(q16).children.first()
+        t.goto(d4)
+        t.playAt("C3")
+        t.goto(q16)
+        val ext = t.extendedLineIds()
+        assertEquals(4, ext.size)
+        assertEquals("D4", t.get(ext[2]).vertex)
+        assertEquals("C3", t.get(ext[3]).vertex)
+    }
+
+    @Test
+    fun deleteNodeRemovesSubtreeAndFixesCurrent() {
+        val t = GameTree()
+        t.playAt("Q16")
+        val q16 = t.currentId
+        t.playAt("D4")
+        t.undo()
+        t.playAt("Q4")
+        val q4 = t.currentId
+        // 删除另一条分支 D4（当前节点在 Q4，不应跳走）
+        val d4 = t.get(q16).children.first()
+        assertTrue(t.deleteNode(d4))
+        assertTrue(t.contains(q4))
+        assertFalse(t.contains(d4))
+        assertEquals(q4, t.currentId)
+        // 删除当前子树 Q4 → 当前回到 Q16，且 Q16 的子节点被清空
+        assertTrue(t.deleteNode(q4))
+        assertFalse(t.contains(q4))
+        assertEquals(q16, t.currentId)
+        assertTrue(t.get(q16).children.isEmpty())
+        // root 不可删
+        assertFalse(t.deleteNode(0))
+    }
 }

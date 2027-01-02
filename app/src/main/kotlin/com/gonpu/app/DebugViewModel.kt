@@ -25,6 +25,7 @@ import com.gonpu.engine.failure.FailureClassifier
 import com.gonpu.engine.game.GameTree
 import com.gonpu.engine.game.GoGame
 import com.gonpu.engine.game.NodeAnalysis
+import com.gonpu.engine.game.TreeLayout
 import com.gonpu.engine.game.PlayResult
 import com.gonpu.engine.game.Stone
 import com.gonpu.engine.game.TreeRow
@@ -98,13 +99,20 @@ data class GameUiState(
     val result: String? = null,
 )
 
-/** 分析主页状态：棋谱树 + 导航 + 曲线（默认只开候选）。 */
+/** 分析流请求的候选数（zhizi-web 变化图展示前 15 个选点）。 */
+private const val ANALYSIS_MAX_MOVES = 15
+
+/** 变化预览的一颗子（半透明叠加在棋盘上，不写入棋谱）。 */
+data class VariationStone(val x: Int, val y: Int, val color: Int, val number: Int)
+
+/** 分析主页状态：棋谱树 + 导航 + 扩展主线曲线 + 变化预览（默认只开候选）。 */
 data class AnalysisUiState(
     val cells: List<Int> = List(361) { 0 },
     val lastX: Int = -1,
     val lastY: Int = -1,
     val toMove: Int = 1,
     val moveNumber: Int = 0,
+    val currentNodeId: Int = 0,
     val autoAlternate: Boolean = true,
     val brush: Int = 1,
     val analyzeOn: Boolean = true,
@@ -114,11 +122,18 @@ data class AnalysisUiState(
     val canNext: Boolean = false,
     val branchIndex: Int = 1,
     val branchCount: Int = 1,
+    /** 扩展主线（root→当前→首选子节点到叶）上每个节点的黑方胜率；-1 表示未分析。 */
     val curve: List<Float> = emptyList(),
+    /** 与 [curve] 一一对应的节点 id，点击曲线时跳转。 */
+    val curveIds: List<Int> = emptyList(),
+    /** 当前节点在 [curve] 中的下标（等于当前手数）。 */
     val curveCurrent: Int = 0,
     val hasAnalysis: Boolean = false,
     val autoAnalyze: Boolean = false,
-    val treeRows: List<TreeRow> = emptyList(),
+    val layout: TreeLayout = TreeLayout(emptyList(), emptyList(), 0f, 0f),
+    /** 变化图中选中的候选点（再次点击/切节点时清除）。 */
+    val selectedCandidate: String? = null,
+    val variationMoves: List<VariationStone> = emptyList(),
     val busy: Boolean = false,
     val status: String = "",
 )
@@ -177,11 +192,16 @@ class DebugViewModel(app: Application) : AndroidViewModel(app) {
     private val analysisMutex = Mutex()
     private val treeLock = Any()
     private var tree = GameTree()
+    /** 引擎棋盘当前对应的棋谱节点（-1 表示未知/需完整同步）。 */
+    @Volatile
     private var syncedNodeId = -1
     @Volatile
     private var analysisActive = false
     @Volatile
     private var analysisSyncedOnce = false
+    /** 当前分析流对应的棋谱节点 id（防止旧局面帧写到新节点/新界面）。 */
+    @Volatile
+    private var analysisTargetNodeId = -1
     private var analysisSyncJob: Job? = null
     private var autoAnalyzeJob: Job? = null
     private var lastRecordMs = 0L
@@ -248,6 +268,8 @@ class DebugViewModel(app: Application) : AndroidViewModel(app) {
                 analyze = null, analyzeFrames = 0,
             )
         }
+        syncedNodeId = -1
+        analysisTargetNodeId = -1
         viewModelScope.launch(Dispatchers.IO) {
             try {
                 stageFastRpcIfNeeded()
@@ -350,7 +372,10 @@ class DebugViewModel(app: Application) : AndroidViewModel(app) {
         analysisActive = false
         analysisSyncJob?.cancel()
         autoAnalyzeJob?.cancel()
-        _analysis.update { it.copy(autoAnalyze = false) }
+        syncedNodeId = -1 // 对弈会用同一个引擎棋盘重置局面
+        _analysis.update {
+            it.copy(autoAnalyze = false, selectedCandidate = null, variationMoves = emptyList())
+        }
         if (!gameStarted) {
             if (_ui.value.state is EngineState.Ready) newMatch()
             return
@@ -766,7 +791,7 @@ class DebugViewModel(app: Application) : AndroidViewModel(app) {
 
     // ------------------------------------------------------------ 分析主页（棋谱树 + play + 曲线）
 
-    /** 进入「分析」页签：重新把引擎同步到当前节点并开始分析。 */
+    /** 进入「分析」页签：把引擎同步到当前节点（增量 undo/play）并开始分析。 */
     fun onAnalysisTabEnter() {
         analysisActive = true
         analysisSyncJob?.cancel()
@@ -781,7 +806,7 @@ class DebugViewModel(app: Application) : AndroidViewModel(app) {
                 stopActiveLocked(f)
                 publishTreeLocked()
                 val id = currentTreeId()
-                if (replayToNodeLocked(f, id)) {
+                if (syncEngineToNodeLocked(f, id)) {
                     analysisSyncedOnce = true
                     startAnalyzeAtCurrentLocked(f)
                 }
@@ -794,7 +819,8 @@ class DebugViewModel(app: Application) : AndroidViewModel(app) {
         analysisActive = false
         analysisSyncJob?.cancel()
         autoAnalyzeJob?.cancel()
-        _analysis.update { it.copy(autoAnalyze = false) }
+        syncedNodeId = -1 // 调试页可能发任意 GTP 命令，引擎棋盘状态不可信
+        _analysis.update { it.copy(autoAnalyze = false, selectedCandidate = null, variationMoves = emptyList()) }
         viewModelScope.launch(Dispatchers.IO) {
             gameMutex.withLock {
                 val f = facade ?: return@withLock
@@ -818,10 +844,34 @@ class DebugViewModel(app: Application) : AndroidViewModel(app) {
         startAnalysisPlay(Coord.toGtp(x, y), forceColor = null)
     }
 
-    /** 在「变化图」里点选候选点：按当前行棋方颜色落这一手，形成变化。 */
-    fun analysisPlayCandidate(vertex: String) {
-        if (Coord.fromGtp(vertex) == null && !vertex.equals("pass", true)) return
-        startAnalysisPlay(vertex, forceColor = Stone.of(_analysis.value.toMove))
+    /**
+     * 变化图里点选候选：只把 PV 作为半透明预览叠在棋盘上（不落子）；
+     * 再点同一候选取消；点棋盘对应点才真正落子形成变化。
+     */
+    fun analysisSelectCandidate(move: String) {
+        val a = _analysis.value
+        if (a.selectedCandidate == move) {
+            _analysis.update { it.copy(selectedCandidate = null, variationMoves = emptyList()) }
+            return
+        }
+        val cands = _ui.value.analyze?.moves.orEmpty().sortedBy { it.order ?: Int.MAX_VALUE }
+        val mv = cands.firstOrNull { it.move == move } ?: return
+        val pv = if (mv.pv.isEmpty()) listOf(mv.move) else mv.pv
+        val stones = ArrayList<VariationStone>()
+        var color = a.toMove
+        for ((idx, v) in pv.take(10).withIndex()) {
+            val p = Coord.fromGtp(v) ?: break
+            stones.add(VariationStone(p.first, p.second, color, idx + 1))
+            color = if (color == 1) 2 else 1
+        }
+        if (stones.isEmpty()) return
+        _analysis.update { it.copy(selectedCandidate = move, variationMoves = stones) }
+    }
+
+    private fun clearVariation() {
+        if (_analysis.value.selectedCandidate != null || _analysis.value.variationMoves.isNotEmpty()) {
+            _analysis.update { it.copy(selectedCandidate = null, variationMoves = emptyList()) }
+        }
     }
 
     private fun startAnalysisPlay(vertex: String, forceColor: Stone?) {
@@ -835,13 +885,26 @@ class DebugViewModel(app: Application) : AndroidViewModel(app) {
                     return@withLock
                 }
                 stopActiveLocked(f)
-                // 引擎棋盘需先与当前节点一致
-                if (syncedNodeId != currentTreeId()) {
-                    if (!replayToNodeLocked(f, currentTreeId())) return@withLock
-                }
+                if (!syncEngineToNodeLocked(f, currentTreeId())) return@withLock
                 val color = forceColor ?: synchronized(treeLock) {
                     val st = _analysis.value
                     if (st.autoAlternate) tree.colorToMove() else if (st.brush == 2) Stone.WHITE else Stone.BLACK
+                }
+                // 当前节点已有同色同点的子节点：直接跳到该变化，不重复 play
+                val existing = synchronized(treeLock) {
+                    tree.get(tree.currentId).children.firstOrNull { cid ->
+                        val n = tree.get(cid)
+                        n.color == color && n.vertex.equals(vertex, ignoreCase = true)
+                    }
+                }
+                if (existing != null) {
+                    synchronized(treeLock) { tree.goto(existing) }
+                    syncedNodeId = existing
+                    clearVariation()
+                    publishTreeLocked(status = "转到已有变化：${if (color == Stone.BLACK) "黑" else "白"} $vertex")
+                    recordCurrentNodePlaceholder()
+                    startAnalyzeAtCurrentLocked(f)
+                    return@withLock
                 }
                 val out = f.request("play ${color.gtp} $vertex")
                 if (out !is GtpOutcome.Reply) {
@@ -851,6 +914,7 @@ class DebugViewModel(app: Application) : AndroidViewModel(app) {
                 }
                 val newId = synchronized(treeLock) { tree.playAt(vertex, color) }
                 syncedNodeId = newId
+                clearVariation()
                 publishTreeLocked(status = "${if (color == Stone.BLACK) "黑" else "白"} $vertex（第 ${synchronized(treeLock) { tree.depth() }} 手）")
                 recordCurrentNodePlaceholder()
                 startAnalyzeAtCurrentLocked(f)
@@ -874,9 +938,10 @@ class DebugViewModel(app: Application) : AndroidViewModel(app) {
                 }
                 stopActiveLocked(f)
                 synchronized(treeLock) { op() }
+                clearVariation()
                 publishTreeLocked(status)
                 val id = currentTreeId()
-                if (replayToNodeLocked(f, id)) startAnalyzeAtCurrentLocked(f)
+                if (syncEngineToNodeLocked(f, id)) startAnalyzeAtCurrentLocked(f)
             }
         }
     }
@@ -888,7 +953,7 @@ class DebugViewModel(app: Application) : AndroidViewModel(app) {
     fun analysisBranchPrev() = analysisNavigate { tree.branchPrev() }
     fun analysisBranchNext() = analysisNavigate { tree.branchNext() }
 
-    /** 跳到任意节点（落子树列表点击）。 */
+    /** 跳到任意节点（落子树点击 / 胜率曲线点击）。 */
     fun analysisGotoNode(nodeId: Int) = analysisNavigate { tree.goto(nodeId) }
 
     fun analysisBack5() = analysisNavigate {
@@ -901,7 +966,7 @@ class DebugViewModel(app: Application) : AndroidViewModel(app) {
         while (i < 5 && tree.next()) i++
     }
 
-    /** 自动分析：当前节点已有分析结果时，每 1.5s 沿主线前进一步（参考 zhizi-web）。 */
+    /** 自动分析：当前节点已有分析结果且还有下一手时，每 1.5s 沿主线前进一步（参考 zhizi-web）。 */
     fun toggleAutoAnalyze() {
         val on = !_analysis.value.autoAnalyze
         _analysis.update { it.copy(autoAnalyze = on) }
@@ -911,24 +976,29 @@ class DebugViewModel(app: Application) : AndroidViewModel(app) {
             while (true) {
                 delay(1500)
                 if (!_analysis.value.autoAnalyze) break
-                val canAdvance = synchronized(treeLock) {
+                val (canAdvance, atLeaf) = synchronized(treeLock) {
                     val cur = tree.currentNode()
-                    cur.analysis != null && cur.children.isNotEmpty()
+                    (cur.analysis != null && cur.children.isNotEmpty()) to cur.children.isEmpty()
+                }
+                if (atLeaf) {
+                    _analysis.update { it.copy(autoAnalyze = false) }
+                    break
                 }
                 if (canAdvance) {
                     analysisNavigate { tree.next() }
-                    // 等新节点分析初始化
                     delay(400)
                 }
             }
         }
     }
 
-    /** 点击胜率曲线：跳到对应手数（沿当前路径）。 */
-    fun analysisJumpToPly(ply: Int) = analysisNavigate { tree.jumpToDepth(ply) }
-
     fun analysisDeleteBranch() = analysisNavigate(status = "已删除当前分支") {
         tree.deleteCurrent()
+    }
+
+    /** 删除任意节点及其子树（落子树长按）。 */
+    fun analysisDeleteNode(nodeId: Int) = analysisNavigate(status = "已删除分支") {
+        tree.deleteNode(nodeId)
     }
 
     fun analysisClear() {
@@ -940,9 +1010,10 @@ class DebugViewModel(app: Application) : AndroidViewModel(app) {
                 if (engineAlive(f.state)) stopActiveLocked(f)
                 synchronized(treeLock) { tree.reset() }
                 syncedNodeId = -1
+                clearVariation()
                 publishTreeLocked(status = "已清空：新棋谱")
                 if (engineAlive(f.state)) {
-                    if (replayToNodeLocked(f, 0)) startAnalyzeAtCurrentLocked(f)
+                    if (syncEngineToNodeLocked(f, 0)) startAnalyzeAtCurrentLocked(f)
                 }
             }
         }
@@ -960,9 +1031,7 @@ class DebugViewModel(app: Application) : AndroidViewModel(app) {
                 val f = facade ?: return@withLock
                 if (!engineAlive(f.state)) return@withLock
                 if (on) {
-                    if (syncedNodeId != currentTreeId()) {
-                        if (!replayToNodeLocked(f, currentTreeId())) return@withLock
-                    }
+                    if (!syncEngineToNodeLocked(f, currentTreeId())) return@withLock
                     startAnalyzeAtCurrentLocked(f)
                 } else if (f.state is EngineState.Analyzing) {
                     f.cancelActive(800)
@@ -976,32 +1045,81 @@ class DebugViewModel(app: Application) : AndroidViewModel(app) {
 
     fun analysisToggleCandidates() = _analysis.update { it.copy(showCandidates = !it.showCandidates) }
 
-    /** 通过 play 指令把引擎棋盘重放到指定节点（从空盘开始按路径逐手 play）。 */
-    private suspend fun replayToNodeLocked(f: EngineFacade, nodeId: Int): Boolean {
-        stopActiveLocked(f)
-        for (cmd in listOf("boardsize 19", "komi 7.5", "kata-set-rules Chinese")) {
+    /**
+     * 把引擎棋盘增量同步到 [targetId]：
+     *  - 同一节点直接返回；
+     *  - 否则找与当前同步节点的公共祖先，只 undo 差异步数，再逐手 play 差异部分
+     *    （上一步/下一步 = 1 手；切换分支 = 1 undo + 1 play），不做整谱重放；
+     *  - 只有引擎重置/导入棋谱/状态不明时才走一次 fullSync（clear_board + play 全路径）。
+     */
+    private suspend fun syncEngineToNodeLocked(f: EngineFacade, targetId: Int): Boolean {
+        val cur = syncedNodeId
+        if (cur == targetId && cur >= 0) return true
+        val curExists = cur >= 0 && synchronized(treeLock) { tree.contains(cur) }
+        if (!curExists) {
+            syncedNodeId = -1
+            return fullSyncLocked(f, targetId)
+        }
+        val pathA = synchronized(treeLock) { tree.pathIds(cur) }
+        val pathB = synchronized(treeLock) { tree.pathIds(targetId) }
+        if (pathA.isEmpty() || pathB.isEmpty() || pathA[0] != 0) {
+            syncedNodeId = -1
+            return fullSyncLocked(f, targetId)
+        }
+        var common = 0
+        while (common < pathA.size && common < pathB.size && pathA[common] == pathB[common]) common++
+        if (common == 0) {
+            syncedNodeId = -1
+            return fullSyncLocked(f, targetId)
+        }
+        val undoCount = pathA.size - common
+        repeat(undoCount) {
+            if (f.request("undo") !is GtpOutcome.Reply) {
+                appendGtp("undo 失败，重置同步")
+                syncedNodeId = -1
+                return fullSyncLocked(f, targetId)
+            }
+        }
+        for (i in common until pathB.size) {
+            val n = synchronized(treeLock) { tree.get(pathB[i]) }
+            val out = f.request("play ${n.color.gtp} ${n.vertex}")
+            if (out !is GtpOutcome.Reply) {
+                appendGtp("同步 play ${n.color.gtp} ${n.vertex} 被拒: ${formatOutcome(out)}")
+                syncedNodeId = -1
+                return fullSyncLocked(f, targetId)
+            }
+        }
+        syncedNodeId = targetId
+        return true
+    }
+
+    /** 引擎状态不明（重启/导入/清空）时重建棋盘：clear_board + 按路径 play。 */
+    private suspend fun fullSyncLocked(f: EngineFacade, targetId: Int): Boolean {
+        for (cmd in listOf("boardsize 19", "clear_board", "komi 7.5", "kata-set-rules Chinese")) {
             if (f.request(cmd) !is GtpOutcome.Reply) {
                 _analysis.update { it.copy(status = "引擎无响应（详见调试页）") }
                 return false
             }
         }
-        val moves = synchronized(treeLock) { tree.pathMoves(nodeId) }
-        for (m in moves) {
-            val out = f.request("play ${m.color.gtp} ${m.vertex}")
+        val path = synchronized(treeLock) { tree.pathIds(targetId) }
+        for (i in 1 until path.size) {
+            val n = synchronized(treeLock) { tree.get(path[i]) }
+            val out = f.request("play ${n.color.gtp} ${n.vertex}")
             if (out !is GtpOutcome.Reply) {
-                appendGtp("回放 play ${m.color.gtp} ${m.vertex} 被拒: ${formatOutcome(out)}")
+                appendGtp("回放 play ${n.color.gtp} ${n.vertex} 被拒: ${formatOutcome(out)}")
                 _analysis.update { it.copy(status = "回放棋谱失败（详见调试页日志）") }
+                syncedNodeId = -1
                 return false
             }
         }
-        syncedNodeId = nodeId
+        syncedNodeId = targetId
         return true
     }
 
     private fun startAnalyzeAtCurrentLocked(f: EngineFacade) {
         val a = _analysis.value
         val side = Stone.of(a.toMove)
-        // 有记录过的分析就先展示（避免切换节点时空白）
+        // 有记录过的分析就先展示（切回分支时无需等第一帧）
         val recorded = synchronized(treeLock) { tree.currentNode().analysis }
         if (recorded != null) {
             _ui.update {
@@ -1017,15 +1135,17 @@ class DebugViewModel(app: Application) : AndroidViewModel(app) {
         } else {
             _ui.update { it.copy(analyze = null) }
         }
+        val target = currentTreeId()
+        analysisTargetNodeId = target
+        lastRecordMs = 0
         if (!a.analyzeOn) {
             _analysis.update { it.copy(status = "分析已关闭") }
             return
         }
         if (f.state !is EngineState.Ready) return
-        if (f.startAnalyze(side.gtp, intervalMs = 100, maxMoves = 5)) {
-            val ply = _analysis.value.moveNumber
+        if (f.startAnalyze(side.gtp, intervalMs = 100, maxMoves = ANALYSIS_MAX_MOVES)) {
             _analysis.update {
-                it.copy(status = "分析中：第 $ply 手 · 轮${if (side == Stone.BLACK) "黑" else "白"}")
+                it.copy(status = "分析中：第 ${a.moveNumber} 手 · 轮${if (side == Stone.BLACK) "黑" else "白"}")
             }
         } else {
             _analysis.update { it.copy(status = "分析启动失败（引擎未就绪或已有任务在跑）") }
@@ -1037,10 +1157,12 @@ class DebugViewModel(app: Application) : AndroidViewModel(app) {
         _ui.update { it.copy(analyze = null, analyzeFrames = 0) }
     }
 
-    /** 分析流回调（引擎线程）：节流把当前节点分析写入棋谱树并刷新胜率曲线。 */
+    /** 分析流回调（读线程）：节流把当前分析写入「对应节点」（旧局面的过期帧丢弃）。 */
     private fun recordAnalysisSnapshot(s: AnalyzeSnapshot) {
         if (!analysisActive) return
         val root = s.root ?: return
+        val target = analysisTargetNodeId
+        if (target < 0) return
         val now = System.currentTimeMillis()
         if (now - lastRecordMs < 250) return
         lastRecordMs = now
@@ -1048,28 +1170,29 @@ class DebugViewModel(app: Application) : AndroidViewModel(app) {
             winrateStm = root.winrate,
             scoreLeadStm = root.scoreLead,
             visits = root.visits,
-            candidates = s.moves.sortedBy { it.order ?: Int.MAX_VALUE }.take(8),
+            candidates = s.moves.sortedBy { it.order ?: Int.MAX_VALUE }.take(ANALYSIS_MAX_MOVES),
         )
         synchronized(treeLock) {
-            tree.recordAnalysis(tree.currentId, na)
+            if (tree.currentId != target || !tree.contains(target)) return@synchronized
+            tree.recordAnalysis(target, na)
             publishTreeLocked()
         }
     }
 
-    /** 把棋谱树当前状态（棋盘/导航/曲线）发布到 UI。 */
+    /** 把棋谱树当前状态（棋盘/导航/扩展主线曲线/布局）发布到 UI。 */
     private fun publishTreeLocked(status: String? = null) {
         synchronized(treeLock) {
             val snap = tree.position()
             val cur = tree.currentNode()
             val path = tree.pathIds()
-            val curve = path.map { id ->
+            val line = tree.extendedLineIds()
+            val curve = line.map { id ->
                 val n = tree.get(id)
                 val side = if (n.color == Stone.EMPTY) Stone.BLACK else n.color.opponent
                 val w = n.analysis?.winrateStm
                 if (w == null) -1f else if (side == Stone.WHITE) 1f - w else w
             }
             val (bi, bc) = tree.branchPos()
-            val hasAnalysis = cur.analysis != null
             _analysis.update {
                 it.copy(
                     cells = snap.cells,
@@ -1077,14 +1200,16 @@ class DebugViewModel(app: Application) : AndroidViewModel(app) {
                     lastY = snap.lastY,
                     toMove = tree.colorToMove().code,
                     moveNumber = tree.depth(),
+                    currentNodeId = tree.currentId,
                     canPrev = cur.parent >= 0,
                     canNext = cur.children.isNotEmpty(),
                     branchIndex = bi,
                     branchCount = bc,
                     curve = curve,
+                    curveIds = line,
                     curveCurrent = (path.size - 1).coerceAtLeast(0),
-                    hasAnalysis = hasAnalysis,
-                    treeRows = tree.treeRows(),
+                    hasAnalysis = cur.analysis != null,
+                    layout = tree.layout(),
                     status = status ?: it.status,
                 )
             }
@@ -1123,7 +1248,7 @@ class DebugViewModel(app: Application) : AndroidViewModel(app) {
                 if (analysisActive && f != null && engineAlive(f.state)) {
                     stopActiveLocked(f)
                     publishTreeLocked()
-                    if (replayToNodeLocked(f, currentTreeId())) startAnalyzeAtCurrentLocked(f)
+                    if (syncEngineToNodeLocked(f, currentTreeId())) startAnalyzeAtCurrentLocked(f)
                 } else {
                     publishTreeLocked()
                 }
@@ -1375,6 +1500,8 @@ class DebugViewModel(app: Application) : AndroidViewModel(app) {
             if (st is EngineState.Failed || st is EngineState.Stopped) {
                 needsResync = true
                 analysisSyncedOnce = false
+                syncedNodeId = -1
+                analysisTargetNodeId = -1
             }
             var hint = ""
             if (st is EngineState.Failed) {
@@ -1394,8 +1521,12 @@ class DebugViewModel(app: Application) : AndroidViewModel(app) {
         }
         f.onStderr = { refreshLogs() }
         f.onAnalyze = { snap ->
-            _ui.update { it.copy(analyze = snap, analyzeFrames = it.analyzeFrames + 1) }
-            recordAnalysisSnapshot(snap)
+            // 分析页签下：只接受属于当前节点的帧；对弈页签（搜索/分析）照旧刷新
+            val stale = analysisActive && analysisTargetNodeId >= 0 && analysisTargetNodeId != currentTreeId()
+            if (!stale) {
+                _ui.update { it.copy(analyze = snap, analyzeFrames = it.analyzeFrames + 1) }
+                if (analysisActive) recordAnalysisSnapshot(snap)
+            }
         }
         f.onAnalyzeEnd = { end ->
             _ui.update { it.copy(lastAnalyzeEnd = describeEnd(end)) }

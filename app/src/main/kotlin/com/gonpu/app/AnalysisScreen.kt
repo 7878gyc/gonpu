@@ -2,7 +2,13 @@ package com.gonpu.app
 
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -12,6 +18,8 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -21,11 +29,10 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
@@ -44,18 +51,28 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.PathEffect
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.drawText
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.gonpu.engine.EngineState
 import com.gonpu.engine.analyze.AnalyzeSnapshot
+import com.gonpu.engine.analyze.MoveInfo
+import com.gonpu.engine.game.Stone
+import com.gonpu.engine.game.TreeLayout
+import com.gonpu.engine.game.TreeLayoutNode
 import java.util.Locale
 import kotlin.math.roundToInt
 
@@ -135,14 +152,16 @@ fun AnalysisScreen(vm: DebugViewModel, onOpenGame: () -> Unit) {
             contentAlignment = Alignment.Center,
         ) {
             val side = if (maxWidth < maxHeight) maxWidth else maxHeight
+            val previewing = a.variationMoves.isNotEmpty()
             GameBoard(
                 cells = a.cells,
                 lastX = a.lastX,
                 lastY = a.lastY,
                 toMove = a.toMove,
-                showOwnership = a.showOwnership,
-                showCandidates = a.showCandidates,
+                showOwnership = a.showOwnership && !previewing,
+                showCandidates = a.showCandidates && !previewing,
                 analyze = ui.analyze,
+                variation = a.variationMoves,
                 modifier = Modifier.size(side),
                 onTap = vm::onAnalysisTap,
             )
@@ -245,7 +264,7 @@ fun AnalysisScreen(vm: DebugViewModel, onOpenGame: () -> Unit) {
                         )
                         "tree" -> TreeTab(a, vm)
                         "winrate" -> WinrateTab(a, ui.analyze, vm)
-                        "variation" -> VariationTab(ui.analyze, vm)
+                        "variation" -> VariationTab(ui.analyze, a, vm)
                         else -> HawkTab()
                     }
                 }
@@ -513,184 +532,371 @@ private fun SheetButton(label: String, onClick: () -> Unit) {
     ) { Text(label, fontSize = 11.sp, maxLines = 1) }
 }
 
-/** 落子树：整棵树按深度缩进列出（当前路径高亮，分支标记，点击跳转，当前分支可删）。 */
+/** 落子树：节点图（zhizi-web MoveTree 样式）——主线横向延伸、分支下方虚线连接；点节点跳转，长按删除分支。 */
 @Composable
 private fun TreeTab(a: AnalysisUiState, vm: DebugViewModel) {
-    if (a.treeRows.isEmpty()) {
+    val layout = a.layout
+    if (layout.nodes.size <= 1) {
         Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-            Text("尚未落子。点棋盘空点落子开始分析。", fontSize = 12.sp, color = TextMuted)
+            Text("尚无落子。点棋盘空点落子开始分析。", fontSize = 12.sp, color = TextMuted)
         }
         return
     }
-    LazyColumn(Modifier.fillMaxSize()) {
-        items(a.treeRows, key = { it.id }) { row ->
-            val indent = ((row.depth - 1).coerceIn(0, 8)) * 12
+    val density = LocalDensity.current
+    val textMeasurer = rememberTextMeasurer()
+    val hScroll = rememberScrollState()
+    val vScroll = rememberScrollState()
+    var pendingDelete by remember { mutableStateOf<Int?>(null) }
+    val pulse by rememberInfiniteTransition(label = "treePulse").animateFloat(
+        initialValue = 0.2f,
+        targetValue = 0.5f,
+        animationSpec = infiniteRepeatable(tween(1000), RepeatMode.Reverse),
+        label = "pulse",
+    )
+    BoxWithConstraints(Modifier.fillMaxSize()) {
+        val viewportPx = with(density) { maxWidth.toPx() }
+        LaunchedEffect(a.currentNodeId, layout) {
+            val cur = layout.nodes.firstOrNull { it.id == a.currentNodeId } ?: return@LaunchedEffect
+            val targetPx = with(density) { cur.x.dp.toPx() } - viewportPx / 2f
+            hScroll.animateScrollTo(targetPx.toInt().coerceAtLeast(0))
+        }
+        Column(Modifier.fillMaxSize()) {
             Row(
+                Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.End,
                 verticalAlignment = Alignment.CenterVertically,
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(start = indent.dp, bottom = 1.dp)
-                    .clip(RoundedCornerShape(4.dp))
-                    .background(if (row.isCurrent) Accent.copy(alpha = 0.14f) else Color.Transparent)
-                    .clickable { vm.analysisGotoNode(row.id) }
-                    .padding(horizontal = 4.dp, vertical = 3.dp),
             ) {
-                Text(
-                    "${row.depth}.",
-                    fontSize = 10.sp,
-                    color = TextMuted,
-                    fontFamily = FontFamily.Monospace,
-                    modifier = Modifier.width(24.dp),
-                )
-                Text(
-                    (if (row.color == com.gonpu.engine.game.Stone.BLACK) "黑 " else "白 ") + row.vertex,
-                    fontSize = 12.sp,
-                    color = if (row.isCurrent) Accent else TextMain,
-                    fontWeight = if (row.isCurrent) FontWeight.Bold else FontWeight.Normal,
-                )
-                if (row.hasBranch) {
-                    Text(" 分支", fontSize = 9.sp, color = Accent)
+                if (a.currentNodeId != 0) {
+                    Text(
+                        "删除当前分支",
+                        fontSize = 10.sp,
+                        color = TextMuted,
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(4.dp))
+                            .clickable { pendingDelete = a.currentNodeId }
+                            .padding(horizontal = 6.dp, vertical = 2.dp),
+                    )
                 }
-                Spacer(Modifier.weight(1f))
-                Text(
-                    row.blackWinrate?.let { "黑 ${pct(it)}" } ?: "—",
-                    fontSize = 10.sp,
-                    color = if (row.blackWinrate != null) TextMain else TextMuted,
-                    fontFamily = FontFamily.Monospace,
-                )
-                if (row.isCurrent && row.depth > 0) {
-                    TextButton(
-                        onClick = { vm.analysisDeleteBranch() },
-                        contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp),
-                    ) { Text("删支", fontSize = 10.sp, color = Color(0xFFFF6B6B)) }
+            }
+            Box(
+                Modifier
+                    .fillMaxSize()
+                    .verticalScroll(vScroll)
+                    .horizontalScroll(hScroll),
+            ) {
+                Canvas(
+                    modifier = Modifier
+                        .size(layout.width.dp, layout.height.dp)
+                        .pointerInput(layout, a.currentNodeId) {
+                            detectTapGestures(
+                                onTap = { off ->
+                                    val hit = hitNode(layout, off.x, off.y, density.density)
+                                    if (hit != null && hit.id != a.currentNodeId) vm.analysisGotoNode(hit.id)
+                                },
+                                onLongPress = { off ->
+                                    val hit = hitNode(layout, off.x, off.y, density.density)
+                                    if (hit != null && hit.id != 0) pendingDelete = hit.id
+                                },
+                            )
+                        },
+                ) {
+                    val sc = density.density
+                    val pos = layout.nodes.associate { it.id to Offset(it.x * sc, it.y * sc) }
+                    // 连线：主线实线，分支虚线
+                    for (e in layout.edges) {
+                        val f = pos[e.fromId] ?: continue
+                        val t = pos[e.toId] ?: continue
+                        if (e.isMainBranch) {
+                            drawLine(Color(0xFF868BA7), f, t, strokeWidth = 1.5f * sc)
+                        } else {
+                            drawLine(
+                                Color(0xFF2A3A5C), f, t,
+                                strokeWidth = 1f * sc,
+                                pathEffect = PathEffect.dashPathEffect(floatArrayOf(4f * sc, 3f * sc), 0f),
+                            )
+                        }
+                    }
+                    // 节点圆 + 手数
+                    for (n in layout.nodes) {
+                        val c = Offset(n.x * sc, n.y * sc)
+                        val r = 14f * sc
+                        val isRoot = n.id == 0
+                        if (n.isCurrent) {
+                            drawCircle(Accent.copy(alpha = pulse), radius = r + 3f * sc, center = c, style = Stroke(width = sc))
+                        }
+                        var fill = Color(0xFF2A3A5C)
+                        var strokeColor: Color? = null
+                        var textColor = TextMuted
+                        if (isRoot) {
+                            fill = Color.Transparent
+                            strokeColor = Color(0xFF868BA7)
+                            textColor = Color(0xFF868BA7)
+                        } else if (n.color == Stone.BLACK) {
+                            fill = Color(0xFF1A1A1A)
+                            textColor = Color(0xFFE0E0E0)
+                        } else {
+                            fill = Color(0xFFF0F0F0)
+                            strokeColor = Color(0xFF8B8FA3)
+                            textColor = Color(0xFF1A1A1A)
+                        }
+                        if (n.isCurrent) strokeColor = Accent
+                        val sw = when {
+                            n.isCurrent -> 2.5f * sc
+                            strokeColor != null -> 1f * sc
+                            else -> 0f
+                        }
+                        drawCircle(fill, radius = r, center = c)
+                        if (sw > 0f && strokeColor != null) {
+                            drawCircle(strokeColor, radius = r, center = c, style = Stroke(width = sw))
+                        }
+                        val label = if (isRoot) "0" else "${n.moveNumber}"
+                        val tl = textMeasurer.measure(
+                            AnnotatedString(label),
+                            style = TextStyle(
+                                color = textColor,
+                                fontSize = (if (isRoot) 10 else 11).sp,
+                                fontWeight = FontWeight.Bold,
+                                fontFamily = FontFamily.Monospace,
+                            ),
+                        )
+                        drawText(tl, topLeft = Offset(c.x - tl.size.width / 2f, c.y - tl.size.height / 2f))
+                    }
                 }
             }
         }
     }
+    pendingDelete?.let { id ->
+        AlertDialog(
+            onDismissRequest = { pendingDelete = null },
+            title = { Text("删除分支", fontSize = 15.sp) },
+            text = {
+                val n = layout.nodes.firstOrNull { it.id == id }
+                Text(
+                    if (n == null) "确认删除此分支及其后续变化？"
+                    else "确认删除第 ${n.moveNumber} 手${if (n.color == Stone.BLACK) "黑" else "白"} ${n.vertex} 及其后续变化？",
+                    fontSize = 13.sp,
+                )
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    pendingDelete = null
+                    vm.analysisDeleteNode(id)
+                }) { Text("删除", color = Color(0xFFFF6B6B)) }
+            },
+            dismissButton = { TextButton(onClick = { pendingDelete = null }) { Text("取消") } },
+        )
+    }
 }
 
-/** 胜率图：曲线 + 实时胜率条（对应 zhizi 的 winrate tab）。 */
+private fun hitNode(layout: TreeLayout, xPx: Float, yPx: Float, scale: Float): TreeLayoutNode? {
+    val x = xPx / scale
+    val y = yPx / scale
+    val r = 20f
+    return layout.nodes.minByOrNull { (it.x - x) * (it.x - x) + (it.y - y) * (it.y - y) }
+        ?.takeIf { (it.x - x) * (it.x - x) + (it.y - y) * (it.y - y) <= r * r }
+}
+
+/** 胜率图：扩展主线曲线（zhizi-web WinrateChart 样式）+ 黑白胜率条。 */
 @Composable
 private fun WinrateTab(a: AnalysisUiState, analyze: AnalyzeSnapshot?, vm: DebugViewModel) {
     Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState())) {
         WinrateCurve(
             curve = a.curve,
-            current = a.curveCurrent,
-            onJump = vm::analysisJumpToPly,
+            curveIds = a.curveIds,
+            currentPly = a.curveCurrent,
+            onJumpNode = vm::analysisGotoNode,
             modifier = Modifier
                 .fillMaxWidth()
-                .height(118.dp),
+                .height(120.dp),
         )
-        Spacer(Modifier.height(6.dp))
+        Spacer(Modifier.height(8.dp))
         val stmWin = analyze?.rootWinrate
         val blackWin = stmWin?.let { if (a.toMove == 1) it else 1f - it }
-        // 黑|白 胜率条（数字在条内，zhizi 风格）
         Row(
             Modifier
                 .fillMaxWidth()
                 .height(18.dp)
-                .clip(RoundedCornerShape(9.dp))
+                .clip(RoundedCornerShape(4.dp))
                 .background(Color(0xFF2A3A5C).copy(alpha = 0.4f)),
         ) {
             if (blackWin == null) {
                 Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                    Text("连接 AI 并开始分析", fontSize = 10.sp, color = TextMuted)
+                    Text("分析后显示胜率", fontSize = 10.sp, color = TextMuted)
                 }
             } else {
+                val bw = blackWin.coerceIn(0.02f, 0.98f)
                 Box(
-                    Modifier
-                        .weight(blackWin.coerceIn(0.05f, 0.95f))
-                        .height(18.dp)
-                        .background(Color(0xFF1A1A1A)),
+                    Modifier.weight(bw).height(18.dp).background(Color(0xFF1A1A1A)),
                     contentAlignment = Alignment.Center,
-                ) { Text("${(blackWin * 100).roundToInt()}%", fontSize = 10.sp, fontWeight = FontWeight.Bold, color = Color.White) }
+                ) {
+                    Text(
+                        "${(blackWin * 100).roundToInt()}%",
+                        fontSize = 10.sp, fontWeight = FontWeight.Bold, color = Color.White,
+                    )
+                }
                 Box(
-                    Modifier
-                        .weight((1f - blackWin).coerceIn(0.05f, 0.95f))
-                        .height(18.dp)
-                        .background(Color(0xFFE8E8E8)),
+                    Modifier.weight(1f - bw).height(18.dp).background(Color(0xFFE8E8E8)),
                     contentAlignment = Alignment.Center,
-                ) { Text("${((1f - blackWin) * 100).roundToInt()}%", fontSize = 10.sp, fontWeight = FontWeight.Bold, color = Color(0xFF1A1A2E)) }
+                ) {
+                    Text(
+                        "${((1f - blackWin) * 100).roundToInt()}%",
+                        fontSize = 10.sp, fontWeight = FontWeight.Bold, color = Color(0xFF1A1A2E),
+                    )
+                }
             }
         }
-        Spacer(Modifier.height(4.dp))
-        val stmLead = analyze?.rootScoreLead
-        val blackLead = stmLead?.let { if (a.toMove == 1) it else -it }
-        Text(
-            "第 ${a.moveNumber} 手 · 黑胜率 " + (blackWin?.let { pct(it) } ?: "—") +
-                (blackLead?.let { " · " + (if (it >= 0) "黑领先 " else "白领先 ") + "%.1f 目".format(Locale.US, kotlin.math.abs(it)) } ?: "") +
-                (analyze?.rootVisits?.let { " · visits $it" } ?: ""),
-            fontSize = 11.sp,
-            color = TextMain,
-            fontFamily = FontFamily.Monospace,
-        )
-        Text(
-            "点击曲线可跳到对应手数；每个已分析节点的胜率都会记入棋谱（导出带分析 SGF 时一并写入）",
-            fontSize = 10.sp,
-            color = TextMuted,
-        )
     }
 }
 
-/** 变化图：当前局面候选点列表，点选候选可在棋盘上落子形成变化。 */
+/** 变化图：双列候选卡片（zhizi-web AnalysisPanel compact 样式），点选预览变化、再点取消。 */
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
-private fun VariationTab(analyze: AnalyzeSnapshot?, vm: DebugViewModel) {
-    val cands = analyze?.moves.orEmpty().sortedBy { it.order ?: Int.MAX_VALUE }.take(6)
+private fun VariationTab(analyze: AnalyzeSnapshot?, a: AnalysisUiState, vm: DebugViewModel) {
+    val cands = analyze?.moves.orEmpty().sortedBy { it.order ?: Int.MAX_VALUE }.take(15)
     if (cands.isEmpty()) {
         Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-            Text("等待分析候选点…", fontSize = 12.sp, color = TextMuted)
+            Text("分析后显示候选选点", fontSize = 12.sp, color = TextMuted)
         }
         return
     }
+    val best = cands.mapNotNull { it.winrate }.maxOrNull() ?: 0f
     Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState())) {
-        Text("点选候选可在当前局面落这一手（形成变化分支）", fontSize = 10.sp, color = TextMuted)
-        Spacer(Modifier.height(2.dp))
-        cands.forEachIndexed { idx, mv ->
-            val wr = mv.winrate?.let { pct(it) } ?: "—"
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .clip(RoundedCornerShape(4.dp))
-                    .clickable { vm.analysisPlayCandidate(mv.move) }
-                    .padding(vertical = 4.dp, horizontal = 2.dp),
-            ) {
-                Text(
-                    "${idx + 1}",
-                    fontSize = 12.sp,
-                    fontWeight = FontWeight.Bold,
-                    color = Accent,
-                    modifier = Modifier.width(18.dp),
-                )
-                Column(Modifier.weight(1f)) {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Text(
-                            mv.move,
-                            fontSize = 13.sp,
-                            fontWeight = FontWeight.Bold,
-                            color = TextMain,
-                            modifier = Modifier.width(44.dp),
-                        )
-                        Text(
-                            "胜率 $wr · ${mv.visits ?: 0} visits",
-                            fontSize = 11.sp,
-                            color = TextMuted,
-                            fontFamily = FontFamily.Monospace,
-                        )
-                    }
-                    if (mv.pv.isNotEmpty()) {
-                        Text(
-                            "PV " + mv.pv.take(9).joinToString(" "),
-                            fontSize = 10.sp,
-                            color = TextMuted,
-                            maxLines = 2,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                    }
+        if (a.selectedCandidate != null) {
+            Text(
+                "变化预览：点棋盘对应点落子；再点已选候选取消",
+                fontSize = 10.sp,
+                color = Accent,
+            )
+            Spacer(Modifier.height(4.dp))
+        }
+        for (rowItems in cands.withIndex().toList().chunked(2)) {
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                rowItems.forEach { item ->
+                    val idx = item.index
+                    val mv = item.value
+                    val wr = mv.winrate ?: best
+                    val color = rankColor(idx, mv.prior ?: 0f, best - wr)
+                    CandidateCard(
+                        idx = idx,
+                        mv = mv,
+                        color = color,
+                        selected = a.selectedCandidate == mv.move,
+                        modifier = Modifier.weight(1f),
+                        onClick = { vm.analysisSelectCandidate(mv.move) },
+                    )
                 }
-                Text("落子 ›", fontSize = 11.sp, color = WinBlack)
+                if (rowItems.size == 1) Spacer(Modifier.weight(1f))
             }
-            Box(Modifier.fillMaxWidth().height(0.5.dp).background(Color(0xFF2A3A5C).copy(alpha = 0.25f)))
+            Spacer(Modifier.height(6.dp))
+        }
+        val pv = cands.firstOrNull()?.pv.orEmpty().take(10)
+        if (pv.isNotEmpty()) {
+            Spacer(Modifier.height(2.dp))
+            Text("主要变化", fontSize = 10.sp, color = TextMuted)
+            Spacer(Modifier.height(4.dp))
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                verticalArrangement = Arrangement.spacedBy(4.dp),
+            ) {
+                val firstBlack = a.toMove == 1
+                pv.forEachIndexed { idx, move ->
+                    val isBlackMove = if (idx % 2 == 0) firstBlack else !firstBlack
+                    Text(
+                        "${idx + 1}.$move",
+                        fontSize = 11.sp,
+                        fontFamily = FontFamily.Monospace,
+                        color = TextMain,
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(4.dp))
+                            .background(
+                                if (isBlackMove) Color(0xFF1A1A1A).copy(alpha = 0.5f)
+                                else Color(0xFFF0F0F0).copy(alpha = 0.2f),
+                            )
+                            .padding(horizontal = 5.dp, vertical = 2.dp),
+                    )
+                }
+            }
+        }
+    }
+}
+
+/** zhizi-web 候选配色：前两名蓝/黄，第三起绿色渐隐；低先验或胜率损失大 → 红。 */
+private fun rankColor(idx: Int, prior: Float, winrateLoss: Float): Color {
+    if (prior < 0.2f || winrateLoss > 0.15f) return Color(0xFFFF6B6B)
+    if (idx == 0) return Color(0xFF4A9EFF)
+    if (idx == 1) return Color(0xFFE8B931)
+    val opacity = maxOf(0.3f, 1f - (idx - 2) * 0.15f)
+    return Color(0xFF4ADE80).copy(alpha = opacity)
+}
+
+@Composable
+private fun CandidateCard(
+    idx: Int,
+    mv: MoveInfo,
+    color: Color,
+    selected: Boolean,
+    modifier: Modifier = Modifier,
+    onClick: () -> Unit,
+) {
+    val score = mv.scoreLead
+    Column(
+        modifier = modifier
+            .clip(RoundedCornerShape(8.dp))
+            .background(if (selected) Accent.copy(alpha = 0.15f) else Color(0xFF1A1A2E).copy(alpha = 0.5f))
+            .border(
+                width = if (selected) 1.dp else 0.dp,
+                color = if (selected) Accent.copy(alpha = 0.5f) else Color.Transparent,
+                shape = RoundedCornerShape(8.dp),
+            )
+            .clickable { onClick() }
+            .padding(horizontal = 8.dp, vertical = 6.dp),
+    ) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Box(
+                contentAlignment = Alignment.Center,
+                modifier = Modifier
+                    .size(16.dp)
+                    .clip(RoundedCornerShape(8.dp))
+                    .background(color.copy(alpha = 0.125f))
+                    .border(1.5.dp, color, RoundedCornerShape(8.dp)),
+            ) {
+                Text("${idx + 1}", fontSize = 9.sp, fontWeight = FontWeight.Bold, color = color)
+            }
+            Spacer(Modifier.width(5.dp))
+            Text(
+                mv.move,
+                fontSize = 11.sp,
+                fontWeight = FontWeight.SemiBold,
+                color = Color(0xFFE0E0E0),
+                fontFamily = FontFamily.Monospace,
+                maxLines = 1,
+            )
+        }
+        Spacer(Modifier.height(4.dp))
+        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+            Text(
+                mv.winrate?.let { String.format(Locale.US, "%.1f%%", it * 100f) } ?: "--",
+                fontSize = 11.sp,
+                fontFamily = FontFamily.Monospace,
+                color = color,
+                maxLines = 1,
+            )
+            Spacer(Modifier.weight(1f))
+            Text(
+                score?.let { String.format(Locale.US, "%+.1f", it) } ?: "--",
+                fontSize = 11.sp,
+                fontFamily = FontFamily.Monospace,
+                color = TextMuted,
+                maxLines = 1,
+            )
+            Spacer(Modifier.weight(1f))
+            Text(
+                mv.visits?.let { if (it > 1000) String.format(Locale.US, "%.1fk", it / 1000.0) else "$it" } ?: "--",
+                fontSize = 11.sp,
+                fontFamily = FontFamily.Monospace,
+                color = Color(0xFF868BA7),
+                maxLines = 1,
+            )
         }
     }
 }
@@ -712,113 +918,136 @@ private fun HawkTab() {
 }
 
 /**
- * 胜率曲线（zhizi-web 风格配色）：横轴手数、纵轴黑方胜率（上=黑优）。
- * [curve] 每个元素为黑方胜率 0..1；-1 表示该手未分析（断线跳过）。
+ * 胜率曲线（zhizi-web WinrateChart 样式）：
+ * 横轴手数（扩展主线：root→当前→首选子节点到叶），纵轴黑方胜率（上=黑优，100/50/0 刻度），
+ * 50% 虚线、分析区间渐变填充 + 琥珀折线、当前手琥珀点；点击跳到对应节点。
  */
 @Composable
 private fun WinrateCurve(
     curve: List<Float>,
-    current: Int,
-    onJump: (Int) -> Unit,
+    curveIds: List<Int>,
+    currentPly: Int,
+    onJumpNode: (Int) -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    val bg = Color(0xFF16213E)
-    val midLine = Color(0xFF2A3A5C)
-    val line = WinBlack
-    val fill = WinBlack.copy(alpha = 0.18f)
-    val curColor = Accent
-
-    Box(modifier = modifier.clip(RoundedCornerShape(6.dp)).background(bg)) {
-        val valid = curve.withIndex().filter { it.value >= 0f }
-        if (valid.isEmpty()) {
-            Text(
-                "等待分析数据以生成胜率曲线…",
-                fontSize = 11.sp,
-                color = TextMuted,
-                modifier = Modifier.align(Alignment.Center),
-            )
-        }
+    val density = LocalDensity.current
+    val textMeasurer = rememberTextMeasurer()
+    val data = if (curve.size > 1) curve.drop(1) else emptyList()
+    Box(
+        modifier = modifier
+            .clip(RoundedCornerShape(8.dp))
+            .background(Color(0xFF1A1A2E)),
+    ) {
         Canvas(
             modifier = Modifier
                 .fillMaxSize()
-                .pointerInput(curve.size) {
+                .pointerInput(data, curveIds) {
                     detectTapGestures { off ->
-                        if (curve.size <= 1) return@detectTapGestures
-                        val pad = 8f
-                        val w = (size.width - pad * 2).coerceAtLeast(1f)
-                        val frac = ((off.x - pad) / w).coerceIn(0f, 1f)
-                        val idx = (frac * (curve.size - 1)).roundToInt().coerceIn(0, curve.size - 1)
-                        onJump(idx)
+                        if (data.isEmpty() || curveIds.size < 2) return@detectTapGestures
+                        val sc = density.density
+                        val left = 35f * sc
+                        val right = size.width - 10f * sc
+                        val plotW = right - left
+                        if (plotW <= 0f || off.x < left || off.x > right) return@detectTapGestures
+                        val maxMoves = maxOf(data.size + 5, 20)
+                        val xStep = plotW / maxMoves
+                        val idx = ((off.x - left) / xStep).toInt()
+                        if (idx in data.indices) {
+                            val nodeId = curveIds.getOrNull(idx + 1) ?: return@detectTapGestures
+                            onJumpNode(nodeId)
+                        }
                     }
                 },
         ) {
-            val pad = 8f
-            val w = size.width - pad * 2
-            val h = size.height
-            val topPad = 6f
-            val botPad = 6f
-            val usableH = (h - topPad - botPad).coerceAtLeast(1f)
+            val sc = density.density
+            val plotLeft = 35f * sc
+            val plotRight = size.width - 10f * sc
+            val plotTop = 10f * sc
+            val plotBottom = size.height - 20f * sc
+            val plotW = (plotRight - plotLeft).coerceAtLeast(1f)
+            val plotH = (plotBottom - plotTop).coerceAtLeast(1f)
 
-            fun xOf(i: Int, total: Int): Float =
-                if (total <= 1) pad + w / 2f else pad + w * i / (total - 1)
+            // 坐标轴
+            drawLine(Color(0xFF2A3A5C), Offset(plotLeft, plotTop), Offset(plotLeft, plotBottom), strokeWidth = 0.5f * sc)
+            drawLine(Color(0xFF2A3A5C), Offset(plotLeft, plotBottom), Offset(plotRight, plotBottom), strokeWidth = 0.5f * sc)
 
-            fun yOf(v: Float): Float = topPad + (1f - v.coerceIn(0f, 1f)) * usableH
-
-            // 50% 中线 + 25/75 虚线
-            drawLine(midLine, Offset(pad, yOf(0.5f)), Offset(pad + w, yOf(0.5f)), strokeWidth = 1.4f)
-            val dash = PathEffect.dashPathEffect(floatArrayOf(6f, 6f), 0f)
-            drawLine(midLine.copy(alpha = 0.6f), Offset(pad, yOf(0.25f)), Offset(pad + w, yOf(0.25f)), strokeWidth = 1f, pathEffect = dash)
-            drawLine(midLine.copy(alpha = 0.6f), Offset(pad, yOf(0.75f)), Offset(pad + w, yOf(0.75f)), strokeWidth = 1f, pathEffect = dash)
-
-            val total = curve.size
-            if (valid.size >= 2) {
-                // 面积（相对 50% 中线）
-                val fillPath = Path()
-                var started = false
-                var lastX = 0f
-                for ((i, v) in curve.withIndex()) {
-                    if (v < 0f) continue
-                    val x = xOf(i, total)
-                    val y = yOf(v)
-                    if (!started) {
-                        fillPath.moveTo(x, yOf(0.5f))
-                        fillPath.lineTo(x, y)
-                        started = true
-                    } else {
-                        fillPath.lineTo(x, y)
-                    }
-                    lastX = x
-                }
-                if (started) {
-                    fillPath.lineTo(lastX, yOf(0.5f))
-                    fillPath.close()
-                    drawPath(fillPath, fill)
-                }
-                // 折线（未分析区间断开）
-                val linePath = Path()
-                var penDown = false
-                for ((i, v) in curve.withIndex()) {
-                    if (v < 0f) {
-                        penDown = false
-                        continue
-                    }
-                    val x = xOf(i, total)
-                    val y = yOf(v)
-                    if (!penDown) {
-                        linePath.moveTo(x, y)
-                        penDown = true
-                    } else {
-                        linePath.lineTo(x, y)
-                    }
-                }
-                drawPath(linePath, line, style = Stroke(width = 2.4f))
+            // Y 轴刻度
+            val labelStyle = TextStyle(color = Color(0xFF868BA7), fontSize = 9.sp)
+            for ((txt, y) in listOf("100" to plotTop, "50" to plotTop + plotH * 0.5f, "0" to plotBottom)) {
+                val tl = textMeasurer.measure(AnnotatedString(txt), style = labelStyle)
+                drawText(tl, topLeft = Offset(plotLeft - 4f * sc - tl.size.width, y - tl.size.height / 2f))
             }
-            if (total > 0) {
-                val cx = xOf(current.coerceIn(0, total - 1), total)
-                drawLine(curColor.copy(alpha = 0.55f), Offset(cx, topPad), Offset(cx, h - botPad), strokeWidth = 1f)
-                val cv = curve.getOrNull(current) ?: -1f
-                if (cv >= 0f) {
-                    drawCircle(curColor, radius = 4.5f, center = Offset(cx, yOf(cv)))
+
+            if (data.isEmpty()) {
+                val tl = textMeasurer.measure(
+                    AnnotatedString("分析后显示胜率曲线"),
+                    style = TextStyle(color = Color(0xFF868BA7), fontSize = 11.sp),
+                )
+                drawText(tl, topLeft = Offset((size.width - tl.size.width) / 2f, (size.height - tl.size.height) / 2f))
+                return@Canvas
+            }
+            val maxMoves = maxOf(data.size + 5, 20)
+            val xStep = plotW / maxMoves
+            fun xOf(i: Int): Float = plotLeft + (i + 0.5f) * xStep
+            fun yOf(v: Float): Float = plotBottom - v.coerceIn(0f, 1f) * plotH
+
+            // 50% 参考线
+            drawLine(
+                Color(0xFF868BA7), Offset(plotLeft, yOf(0.5f)), Offset(plotRight, yOf(0.5f)),
+                strokeWidth = 0.5f * sc,
+                pathEffect = PathEffect.dashPathEffect(floatArrayOf(4f * sc, 4f * sc), 0f),
+            )
+
+            // 按未分析点切段
+            val segments = ArrayList<List<Pair<Int, Float>>>()
+            var seg = ArrayList<Pair<Int, Float>>()
+            for (i in data.indices) {
+                val v = data[i]
+                if (v < 0f) {
+                    if (seg.isNotEmpty()) {
+                        segments.add(seg)
+                        seg = ArrayList()
+                    }
+                    continue
+                }
+                seg.add(i to v)
+            }
+            if (seg.isNotEmpty()) segments.add(seg)
+
+            val brush = Brush.verticalGradient(
+                0f to Color(0x264A9EFF),
+                0.5f to Color(0x054A9EFF),
+                1f to Color(0x26FF6B6B),
+                startY = plotTop,
+                endY = plotBottom,
+            )
+            for (s in segments) {
+                if (s.size >= 2) {
+                    val fillPath = Path()
+                    fillPath.moveTo(xOf(s[0].first), plotBottom)
+                    for ((i, v) in s) fillPath.lineTo(xOf(i), yOf(v))
+                    fillPath.lineTo(xOf(s.last().first), plotBottom)
+                    fillPath.close()
+                    drawPath(fillPath, brush)
+                    val linePath = Path()
+                    linePath.moveTo(xOf(s[0].first), yOf(s[0].second))
+                    for (k in 1 until s.size) linePath.lineTo(xOf(s[k].first), yOf(s[k].second))
+                    drawPath(linePath, Color(0xFFE8B931), style = Stroke(width = 1.5f * sc))
+                } else {
+                    val (i, v) = s[0]
+                    drawCircle(Color(0x40E8B931), radius = 4f * sc, center = Offset(xOf(i), yOf(v)))
+                    drawCircle(Color(0xFFE8B931), radius = 2f * sc, center = Offset(xOf(i), yOf(v)))
+                }
+            }
+
+            // 当前手标记
+            if (currentPly in 1..data.size) {
+                val v = data[currentPly - 1]
+                if (v >= 0f) {
+                    val cx = xOf(currentPly - 1)
+                    val cy = yOf(v)
+                    drawCircle(Color(0x4DE8B931), radius = 5f * sc, center = Offset(cx, cy))
+                    drawCircle(Color(0xFFE8B931), radius = 3f * sc, center = Offset(cx, cy))
                 }
             }
         }

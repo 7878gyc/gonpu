@@ -44,6 +44,7 @@ import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.PathEffect
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.text.AnnotatedString
@@ -428,6 +429,7 @@ internal fun GameBoard(
     showOwnership: Boolean,
     showCandidates: Boolean,
     analyze: AnalyzeSnapshot?,
+    variation: List<VariationStone> = emptyList(),
     modifier: Modifier = Modifier,
     onTap: (Int, Int) -> Unit,
 ) {
@@ -476,9 +478,10 @@ internal fun GameBoard(
             }
         }
 
-        // 形势判断（ownership，换算成黑方视角）
+        // 形势判断（ownership，换算成黑方视角）；变化预览时隐藏以保证预览清晰
+        val previewing = variation.isNotEmpty()
         val own = analyze?.ownership
-        if (showOwnership && own != null && own.size == n * n) {
+        if (showOwnership && !previewing && own != null && own.size == n * n) {
             for (yi in 0 until n) {
                 for (xi in 0 until n) {
                     val v = own[yi * n + xi]
@@ -514,14 +517,14 @@ internal fun GameBoard(
             }
         }
 
-        // 最后一手标记
-        if (lastX in 0 until n && lastY in 0 until n) {
+        // 最后一手标记（变化预览时隐藏）
+        if (!previewing && lastX in 0 until n && lastY in 0 until n) {
             val center = Offset(pad + lastX * cell, pad + lastY * cell)
             drawCircle(Color(0xFFE53935), radius = cell * 0.15f, center = center)
         }
 
-        // 候选点（LizzieYzy 风格：彩色圆 + 序号，旁标胜率%）
-        if (showCandidates) {
+        // 候选点（LizzieYzy 风格：彩色圆 + 序号，旁标胜率%）；变化预览时隐藏
+        if (showCandidates && !previewing) {
             val palette = intArrayOf(
                 0xFF009688.toInt(),
                 0xFF3F51B5.toInt(),
@@ -560,6 +563,41 @@ internal fun GameBoard(
                     )
                     drawText(labelLayout, topLeft = Offset(lx, ly))
                 }
+            }
+        }
+
+        // 变化预览（zhizi-web 风格：半透明棋子 + 虚线描边 + 手数；不写入棋谱）
+        if (previewing) {
+            val dash = PathEffect.dashPathEffect(floatArrayOf(cell * 0.16f, cell * 0.16f), 0f)
+            for (vm in variation) {
+                if (vm.x !in 0 until n || vm.y !in 0 until n) continue
+                val center = Offset(pad + vm.x * cell, pad + vm.y * cell)
+                val r = cell * 0.40f
+                val isBlack = vm.color == 1
+                drawCircle(
+                    (if (isBlack) Color(0xFF1A1A1A) else Color(0xFFF0F0F0)).copy(alpha = 0.65f),
+                    radius = r, center = center,
+                )
+                drawCircle(
+                    if (isBlack) Color(0xFFE8B931) else Color(0xFF4A9EFF),
+                    radius = r, center = center,
+                    style = Stroke(width = cell * 0.055f, pathEffect = dash),
+                )
+                val numLayout = textMeasurer.measure(
+                    AnnotatedString("${vm.number}"),
+                    style = TextStyle(
+                        color = if (isBlack) Color.White else Color(0xFF1A1A1A),
+                        fontSize = (cell * 0.30f).toSp(),
+                        fontWeight = FontWeight.Bold,
+                    ),
+                )
+                drawText(
+                    numLayout,
+                    topLeft = Offset(
+                        center.x - numLayout.size.width / 2f,
+                        center.y - numLayout.size.height / 2f,
+                    ),
+                )
             }
         }
     }
