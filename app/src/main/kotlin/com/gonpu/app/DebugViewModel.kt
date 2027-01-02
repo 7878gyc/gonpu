@@ -2,6 +2,7 @@ package com.gonpu.app
 
 import android.app.Application
 import android.content.Context
+import android.net.ConnectivityManager
 import android.net.Uri
 import android.os.Build
 import android.os.SystemClock
@@ -19,6 +20,15 @@ import com.gonpu.engine.coord.Coord
 import com.gonpu.engine.config.EngineSettings
 import com.gonpu.engine.config.GenConfigRequest
 import com.gonpu.engine.config.GenConfigResult
+import com.gonpu.engine.catalog.CatalogFetchResult
+import com.gonpu.engine.catalog.CatalogFetcher
+import com.gonpu.engine.catalog.CatalogModel
+import com.gonpu.engine.catalog.CatalogParseResult
+import com.gonpu.engine.catalog.CatalogRequest
+import com.gonpu.engine.catalog.DownloadRequest
+import com.gonpu.engine.catalog.DownloadResult
+import com.gonpu.engine.catalog.FileDownloader
+import com.gonpu.engine.catalog.ModelCatalog
 import com.gonpu.engine.config.GenConfigRunner
 import com.gonpu.engine.config.Timeouts
 import com.gonpu.engine.env.ElfArch
@@ -34,6 +44,7 @@ import com.gonpu.engine.game.PlayResult
 import com.gonpu.engine.game.Stone
 import com.gonpu.engine.game.TreeRow
 import com.gonpu.engine.analyze.RootInfo
+import com.gonpu.engine.gtp.CancelResult
 import com.gonpu.engine.gtp.GtpOutcome
 import com.gonpu.engine.log.LogEntry
 import com.gonpu.engine.log.LogLevel
@@ -176,6 +187,66 @@ data class ModelEntry(
     val tunedSummary: String = "",
 )
 
+/** 在线目录条目（安装状态聚合）。 */
+data class CatalogEntryUi(
+    val model: CatalogModel,
+    val installed: Boolean,
+    val isCurrentModel: Boolean,
+)
+
+/** 目录页状态（PRD §5.2.3）。 */
+data class CatalogUiState(
+    val entries: List<CatalogEntryUi> = emptyList(),
+    val updatedAt: String = "",
+    /** 当前展示的是缓存版本（拉取失败回退）。 */
+    val fromCache: Boolean = false,
+    val error: String = "",
+    val schemaTooNew: Boolean = false,
+    val fetching: Boolean = false,
+)
+
+/** 单文件/单模型的下载任务展示。 */
+data class DownloadTaskUi(
+    val catalogId: String,
+    /** 0-based 当前文件序号。 */
+    val fileIndex: Int,
+    val fileCount: Int,
+    val currentFile: String,
+    /** 全包聚合：已下载字节 / 总字节。 */
+    val doneBytes: Long,
+    val totalBytes: Long,
+    val speedBps: Long,
+    /** pending / downloading / installing / done / failed / cancelled / wait_confirm */
+    val status: String,
+    val message: String = "",
+)
+
+/** 向导路线（PRD §5.1 步骤 3）。 */
+data class WizardRoute(
+    val key: String,
+    val title: String,
+    val desc: String,
+    val available: Boolean,
+    val missing: List<String>,
+)
+
+/** 向导自检项（PRD §5.1 步骤 5）。 */
+data class WizardCheck(val name: String, val pass: Boolean, val detail: String)
+
+/** 首次启动向导状态。 */
+data class WizardUiState(
+    val step: Int = 0,
+    val deviceLines: List<String> = emptyList(),
+    val routes: List<WizardRoute> = emptyList(),
+    val selectedRoute: String = "snpe",
+    /** 自检结果（步骤 5）。 */
+    val checks: List<WizardCheck> = emptyList(),
+    val checkRunning: Boolean = false,
+    val checkMessage: String = "",
+    /** 全部通过后的完成提示。 */
+    val finished: Boolean = false,
+)
+
 /** 棋谱库条目（files/sgfs 目录下的 .sgf 文件）。 */
 data class SgfEntry(
     val file: File,
@@ -273,6 +344,31 @@ class DebugViewModel(app: Application) : AndroidViewModel(app) {
     @Volatile
     private var tuneCancel = false
 
+    // ---- 在线目录与下载（PRD §5.2.3）----
+    private val _catalog = MutableStateFlow(CatalogUiState())
+    val catalog: StateFlow<CatalogUiState> = _catalog
+
+    private val _downloads = MutableStateFlow<Map<String, DownloadTaskUi>>(emptyMap())
+    val downloads: StateFlow<Map<String, DownloadTaskUi>> = _downloads
+
+    private val downloadMutex = Mutex()
+    private val cancelledDownloads = java.util.Collections.synchronizedSet(HashSet<String>())
+    private val confirmedMetered = HashSet<String>()
+    @Volatile
+    private var downloadWorkerActive = false
+    /** 首次启动已尝试拉取过目录（避免重复请求）。 */
+    @Volatile
+    private var catalogBootFetched = false
+
+    // ---- 首次启动向导（PRD §5.1）----
+    private val _wizard = MutableStateFlow(WizardUiState())
+    val wizard: StateFlow<WizardUiState> = _wizard
+
+    private val _wizardVisible = MutableStateFlow(false)
+    val wizardVisible: StateFlow<Boolean> = _wizardVisible
+    @Volatile
+    private var wizardChecksRunning = false
+
     private val htpVersion: Int?
 
     init {
@@ -308,7 +404,13 @@ class DebugViewModel(app: Application) : AndroidViewModel(app) {
             )
         }
         refreshSgfs()
+        refreshWizardVisibility()
         startTicker()
+        // 冷启动后台拉一次模型目录（有网即更新；失败回退缓存/静默）
+        viewModelScope.launch(Dispatchers.IO) {
+            kotlinx.coroutines.delay(2500)
+            if (!catalogBootFetched) refreshCatalog(force = false, onBoot = true)
+        }
     }
 
     // ------------------------------------------------------------ 设置读写
@@ -337,6 +439,8 @@ class DebugViewModel(app: Application) : AndroidViewModel(app) {
             pondering = bool("s_pondering", d.pondering),
             firstLoadTimeoutSec = int("s_firstLoadTimeoutSec", d.firstLoadTimeoutSec),
             logLevel = str("s_logLevel", d.logLevel),
+            catalogUrl = str("s_catalogUrl", d.catalogUrl),
+            mirrorPrefix = str("s_mirror", d.mirrorPrefix),
         ).normalized()
     }
 
@@ -359,6 +463,8 @@ class DebugViewModel(app: Application) : AndroidViewModel(app) {
             .putString("s_pondering", s.pondering.toString())
             .putString("s_firstLoadTimeoutSec", s.firstLoadTimeoutSec.toString())
             .putString("s_logLevel", s.logLevel)
+            .putString("s_catalogUrl", s.catalogUrl)
+            .putString("s_mirror", s.mirrorPrefix)
             .apply()
     }
 
@@ -2071,6 +2177,449 @@ class DebugViewModel(app: Application) : AndroidViewModel(app) {
         Stone.BLACK -> "黑"
         Stone.WHITE -> "白"
         else -> "空"
+    }
+
+    // ------------------------------------------------------------ 在线模型目录与下载（PRD §5.2.3）
+
+    private fun modelsInstallDir(): File = File(getApplication<Application>().filesDir, "models")
+
+    private fun catalogCacheFile(): File =
+        File(File(getApplication<Application>().filesDir, "cache/catalog"), "models.json")
+
+    private fun catalogEtagFile(): File =
+        File(File(getApplication<Application>().filesDir, "cache/catalog"), "models.etag")
+
+    /** 拉取模型目录：200 更新缓存 / 304 沿用 / 失败回退缓存并标注。 */
+    fun refreshCatalog(force: Boolean = true, onBoot: Boolean = false) {
+        if (_catalog.value.fetching) return
+        catalogBootFetched = true
+        val st = _settings.value
+        _catalog.update { it.copy(fetching = true, error = "") }
+        viewModelScope.launch(Dispatchers.IO) {
+            val req = CatalogRequest(
+                url = st.catalogUrl,
+                mirrorPrefix = st.mirrorPrefix.ifBlank { null },
+                cacheFile = catalogCacheFile(),
+                etagFile = catalogEtagFile(),
+            )
+            var logged = false
+            val res = CatalogFetcher.fetch(req) { line ->
+                if (!onBoot) appendGtp("目录: $line")
+                logged = true
+            }
+            when (res) {
+                is CatalogFetchResult.Fresh -> publishCatalog(res.catalog, fromCache = false, error = "")
+                is CatalogFetchResult.NotModified -> publishCatalog(res.catalog, fromCache = true, error = "")
+                is CatalogFetchResult.Unavailable -> {
+                    val cached = res.cached
+                    appendGtp("目录拉取失败: ${res.message}${if (cached != null) "（已回退缓存）" else ""}")
+                    if (cached != null) {
+                        publishCatalog(cached, fromCache = true, error = "目录拉取失败：${res.message}（当前为缓存版本）")
+                    } else {
+                        _catalog.update { it.copy(fetching = false, error = "目录暂不可用：${res.message}") }
+                    }
+                }
+                is CatalogFetchResult.SchemaTooNew -> {
+                    val cached = res.cached
+                    appendGtp("目录版本过高: ${res.message}")
+                    if (cached != null) {
+                        publishCatalog(cached, fromCache = true, error = "清单版本高于 App，请更新 App（当前为缓存版本）", tooNew = true)
+                    } else {
+                        _catalog.update { it.copy(fetching = false, error = res.message, schemaTooNew = true) }
+                    }
+                }
+            }
+            _catalog.update { it.copy(fetching = false) }
+        }
+    }
+
+    private fun publishCatalog(r: CatalogParseResult, fromCache: Boolean, error: String, tooNew: Boolean = false) {
+        refreshModels()
+        val currentPath = _ui.value.modelPath
+        val installed = modelsInstalledSet()
+        val entries = r.models.map { m ->
+            val key = m.files.firstOrNull()?.name?.removeSuffix(".bin.gz").orEmpty()
+            val done = m.files.all { f -> installed.any { it.first == f.name && it.second == f.size } }
+            CatalogEntryUi(
+                model = m,
+                installed = done,
+                isCurrentModel = done && m.files.any { it.name.endsWith(".bin.gz") } &&
+                    installed.any { it.first.endsWith(".bin.gz") && currentPath.endsWith(it.first) },
+            )
+        }
+        _catalog.update {
+            it.copy(
+                entries = entries,
+                updatedAt = r.updatedAt,
+                fromCache = fromCache,
+                error = error,
+                schemaTooNew = tooNew,
+            )
+        }
+    }
+
+    /** 已安装文件清单（name, size）：在两个候选模型目录中查找。 */
+    private fun modelsInstalledSet(): List<Pair<String, Long>> {
+        val app = getApplication<Application>()
+        val dirs = listOfNotNull(
+            File(app.filesDir, "models"),
+            app.getExternalFilesDir(null)?.let { File(it, "models") },
+        )
+        return dirs.flatMap { d -> d.listFiles()?.filter { it.isFile }?.map { it.name to it.length() } ?: emptyList() }
+    }
+
+    /** 点击"下载"：蜂窝网络需确认（PRD）；随后排队下载。 */
+    fun downloadModel(id: String) {
+        val entry = _catalog.value.entries.firstOrNull { it.model.id == id } ?: return
+        if (_downloads.value[id]?.status in listOf("downloading", "pending", "installing", "wait_confirm")) return
+        val metered = try {
+            val cm = getApplication<Application>().getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
+            cm.isActiveNetworkMetered
+        } catch (_: Exception) {
+            false
+        }
+        if (metered && id !in confirmedMetered) {
+            _downloads.update {
+                it + (id to DownloadTaskUi(id, 0, entry.model.files.size, "", 0, entry.model.totalBytes, 0, "wait_confirm", "当前为蜂窝网络，确认后开始下载"))
+            }
+            return
+        }
+        enqueueDownload(id)
+    }
+
+    fun confirmDownload(id: String) {
+        confirmedMetered.add(id)
+        val t = _downloads.value[id] ?: return
+        _downloads.update { it - id }
+        enqueueDownload(id)
+    }
+
+    fun cancelDownload(id: String) {
+        cancelledDownloads.add(id)
+    }
+
+    private fun enqueueDownload(id: String) {
+        val entry = _catalog.value.entries.firstOrNull { it.model.id == id } ?: return
+        viewModelScope.launch(Dispatchers.IO) {
+            downloadMutex.withLock {
+                if (id in cancelledDownloads) {
+                    cancelledDownloads.remove(id)
+                    _downloads.update { it - id }
+                    return@withLock
+                }
+                runDownloadLocked(entry.model)
+            }
+        }
+    }
+
+    /**
+     * 顺序下载一个模型包的所有文件到 cacheDir/dl/<id>/，全部成功后按清单文件名
+     * 原子入库到 files/models/。任一失败：删除本次已复制入库的文件（不留半成品包），
+     * 保留 .part 供下次断点续传。
+     */
+    private suspend fun runDownloadLocked(m: CatalogModel) {
+        val app = getApplication<Application>()
+        val dlDir = File(File(app.cacheDir, "dl"), m.id)
+        dlDir.mkdirs()
+        val installDir = modelsInstallDir().apply { mkdirs() }
+        val mirror = _settings.value.mirrorPrefix.ifBlank { null }
+        val total = m.totalBytes
+        var aggDone = 0L
+        var lastUi = 0L
+        fun task(index: Int, file: com.gonpu.engine.catalog.CatalogFile, done: Long, speed: Long, status: String, msg: String = "") {
+            _downloads.update {
+                it + (m.id to DownloadTaskUi(m.id, index, m.files.size, file.name, aggDone + done, total, speed, status, msg))
+            }
+        }
+        task(0, m.files.first(), 0, 0, "pending")
+        val staged = mutableListOf<File>()
+        var failure: String? = null
+        var cancelled = false
+        for ((index, f) in m.files.withIndex()) {
+            if (cancelledDownloads.contains(m.id)) {
+                cancelled = true
+                break
+            }
+            val destInInstall = File(installDir, f.name)
+            if (destInInstall.isFile && destInInstall.length() == f.size) {
+                aggDone += f.size
+                continue // 已有同大小文件，跳过
+            }
+            val destInDl = File(dlDir, f.name)
+            val urls = f.urls.map { CatalogFetcher.applyMirror(it, mirror) }
+            task(index, f, 0, 0, "downloading")
+            var lastDone = 0L
+            val res = FileDownloader.download(
+                DownloadRequest(
+                    urls = urls,
+                    destFile = destInDl,
+                    expectedSize = f.size,
+                    sha256 = f.sha256,
+                    validateMagic = f.sha256 != null || true,
+                ),
+                progress = { p ->
+                    lastDone = p.doneBytes
+                    val now = System.currentTimeMillis()
+                    if (now - lastUi > 300) {
+                        lastUi = now
+                        task(index, f, p.doneBytes, p.speedBps, "downloading")
+                    }
+                },
+                isCancelled = { cancelledDownloads.contains(m.id) },
+            ) { line -> appendGtp("下载: $line") }
+            when (res) {
+                is DownloadResult.Done -> {
+                    staged.add(destInDl)
+                    aggDone += f.size
+                }
+                is DownloadResult.Cancelled -> {
+                    cancelled = true
+                    break
+                }
+                is DownloadResult.Failed -> {
+                    failure = "${f.name}: ${res.message}"
+                    break
+                }
+            }
+            lastDone = 0
+        }
+        cancelledDownloads.remove(m.id)
+        when {
+            cancelled -> {
+                task(m.files.size - 1, m.files.last(), 0, 0, "cancelled", "已取消（进度保留，下次继续）")
+                // 失败清理：不留半成品包（dl 目录里保留 .part 续传；未续传完成的整文件也在 dl 里，不入库）
+                _downloads.update {
+                    val cur = it[m.id] ?: return@update it
+                    it + (m.id to cur.copy(status = "cancelled", message = "已取消；重新下载将从断点继续"))
+                }
+            }
+            failure != null -> {
+                // 清空 dl 目录中的完整文件（保留 .part），库目录不留任何本次文件
+                dlDir.listFiles()?.filter { !it.name.endsWith(".part") }?.forEach { it.delete() }
+                task(m.files.size - 1, m.files.last(), 0, 0, "failed", failure ?: "下载失败")
+            }
+            else -> {
+                // 全部成功：逐个原子入库
+                _downloads.update {
+                    val cur = it[m.id] ?: return@update it
+                    it + (m.id to cur.copy(status = "installing", message = "正在入库…"))
+                }
+                var installFailed: String? = null
+                for (f in m.files) {
+                    val src = File(dlDir, f.name)
+                    val dst = File(installDir, f.name)
+                    try {
+                        if (dst.exists()) dst.delete()
+                        if (!src.renameTo(dst)) {
+                            src.copyTo(dst, overwrite = true)
+                            src.delete()
+                        }
+                        staged.remove(src)
+                    } catch (e: Exception) {
+                        installFailed = "${f.name}: ${e.message}"
+                        break
+                    }
+                }
+                if (installFailed != null) {
+                    // 入库失败：删除已入库文件，不留半成品
+                    for (f in m.files) File(installDir, f.name).takeIf { it.isFile }?.let { if (staged.isEmpty()) it.delete() }
+                    dlDir.listFiles()?.filter { !it.name.endsWith(".part") }?.forEach { it.delete() }
+                    task(m.files.size - 1, m.files.last(), 0, 0, "failed", "入库失败：$installFailed")
+                } else {
+                    dlDir.listFiles()?.forEach { it.delete() }
+                    refreshModels()
+                    refreshCatalogInstalledFlags()
+                    appendGtp("模型包安装完成：${m.name}（${formatBytes(total)}）")
+                    _downloads.update {
+                        val cur = it[m.id] ?: return@update it
+                        it + (m.id to cur.copy(status = "done", doneBytes = total, message = "安装完成"))
+                    }
+                    if (_ui.value.modelPath.isBlank() || !File(_ui.value.modelPath).isFile) {
+                        val stub = m.files.firstOrNull { it.name.endsWith(".bin.gz") }
+                        if (stub != null) {
+                            _ui.update { it.copy(modelPath = File(installDir, stub.name).absolutePath) }
+                            refreshModelSummary()
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private fun refreshCatalogInstalledFlags() {
+        val installed = modelsInstalledSet().toHashSet()
+        val currentPath = _ui.value.modelPath
+        _catalog.update { st ->
+            st.copy(
+                entries = st.entries.map { e ->
+                    val done = e.model.files.all { f -> (f.name to f.size) in installed }
+                    val current = done && e.model.files.any { it.name.endsWith(".bin.gz") && currentPath.endsWith(it.name) }
+                    e.copy(installed = done, isCurrentModel = current)
+                },
+            )
+        }
+    }
+
+    // ------------------------------------------------------------ 首次启动向导（PRD §5.1）
+
+    private fun refreshWizardVisibility() {
+        val done = prefs.getBoolean("wizard_done", false)
+        val hasModel = modelsInstalledSet().any { it.first.endsWith(".bin.gz") } || _ui.value.modelPath.isNotBlank()
+        _wizardVisible.value = !done && !hasModel
+    }
+
+    /** 从设置页重新运行向导。 */
+    fun startWizardOver() {
+        prefs.edit().putBoolean("wizard_done", false).apply()
+        _wizard.value = WizardUiState()
+        prepareWizardDeviceStep()
+        _wizardVisible.value = true
+    }
+
+    /** 向导可见时由 UI 调用：填充设备检测与路线（≤1s）。 */
+    fun prepareWizardDeviceStep() {
+        val app = getApplication<Application>()
+        val missing = missingRuntimeFiles()
+        val tfliteOk = listOf(
+            File(app.filesDir, "runtimes/libtensorflowlite.so"),
+            File(app.filesDir, "runtimes/libQnnTFLiteDelegate.so"),
+        ).any { it.isFile }
+        val lines = listOf(
+            "系统：Android ${Build.VERSION.RELEASE}（API ${Build.VERSION.SDK_INT}）",
+            "机型：${Build.MANUFACTURER} ${Build.MODEL}",
+            "ABI：${Build.SUPPORTED_ABIS.takeIf { it.isNotEmpty() }?.joinToString() ?: "未知"}",
+            "SoC：${_ui.value.socSummary}",
+            "运行库：" + if (missing.isEmpty()) "SNPE 运行库就绪" else "缺 ${missing.joinToString()}（可稍后导入）",
+            "TFLite 运行时：" + if (tfliteOk) "已导入" else "未导入（可选）",
+        )
+        _wizard.value = _wizard.value.copy(step = 1, deviceLines = lines, routes = buildWizardRoutes(), finished = false)
+    }
+
+    private fun buildWizardRoutes(): List<WizardRoute> {
+        val missingSnpe = missingRuntimeFiles()
+        val app = getApplication<Application>()
+        val tfliteLibs = listOf(
+            File(app.filesDir, "runtimes/libtensorflowlite.so"),
+            File(app.filesDir, "runtimes/libQnnTFLiteDelegate.so"),
+        )
+        val missingTf = tfliteLibs.filter { !it.isFile }.map { it.name }
+        val htp = htpVersion
+        return listOf(
+            WizardRoute(
+                key = "snpe",
+                title = "DLC / SNPE（推荐）",
+                desc = "高通 HTP v${htp ?: "?"} NPU 加速；需 SNPE 运行库（${if (missingSnpe.isEmpty()) "已就绪" else "缺 ${missingSnpe.size} 个文件"}）",
+                available = missingSnpe.isEmpty(),
+                missing = missingSnpe,
+            ),
+            WizardRoute(
+                key = "tflite",
+                title = "TFLite / QNN",
+                desc = "TensorFlow Lite + QNN delegate；需 libtensorflowlite.so 与 libQnnTFLiteDelegate.so",
+                available = missingTf.isEmpty(),
+                missing = missingTf,
+            ),
+            WizardRoute(
+                key = "eigen",
+                title = "仅 CPU（Eigen）",
+                desc = "无需加速库，速度显著较慢；仅建议验证链路时使用（需自行导入真权重 .bin.gz）",
+                available = true,
+                missing = emptyList(),
+            ),
+        )
+    }
+
+    fun wizardSelectRoute(key: String) {
+        _wizard.update { it.copy(selectedRoute = key, routes = buildWizardRoutes()) }
+    }
+
+    fun wizardNext() {
+        val w = _wizard.value
+        when (w.step) {
+            0 -> prepareWizardDeviceStep() // 进入步骤 2（设备检测）
+            1 -> _wizard.update { it.copy(step = 2, routes = buildWizardRoutes()) }
+            2 -> _wizard.update { it.copy(step = 3) }
+            3 -> _wizard.update { it.copy(step = 4) }
+        }
+    }
+
+    fun wizardBack() {
+        val w = _wizard.value
+        if (w.step > 0) _wizard.update { it.copy(step = w.step - 1) }
+    }
+
+    /** 步骤 1 的"跳过，仅浏览"与左上角退出：不再自动出现（可在设置里重跑）。 */
+    fun finishWizard(jumpToModels: Boolean = false, onDone: () -> Unit) {
+        prefs.edit().putBoolean("wizard_done", true).apply()
+        _wizardVisible.value = false
+        onDone()
+    }
+
+    /** 步骤 5：启动自检（启动 → name/version → kata-list-params → 短分析+取消）。 */
+    fun wizardRunSelfCheck() {
+        if (wizardChecksRunning) return
+        wizardChecksRunning = true
+        _wizard.update { it.copy(checkRunning = true, checks = emptyList(), checkMessage = "") }
+        viewModelScope.launch(Dispatchers.IO) {
+            val checks = ArrayList<WizardCheck>()
+            fun add(name: String, pass: Boolean, detail: String) {
+                checks.add(WizardCheck(name, pass, detail))
+                _wizard.update { it.copy(checks = checks.toList()) }
+            }
+            try {
+                // 1) 启动引擎
+                val f = ensureFacade()
+                val spec = buildSpec()
+                val started = try {
+                    f.start(spec)
+                } catch (e: Exception) {
+                    add("启动引擎", false, "异常：${e.message}")
+                    return@launch
+                }
+                add(
+                    "启动引擎",
+                    started,
+                    if (started) "模型 ${File(_ui.value.modelPath).name} 加载成功" else "启动失败（${f.state}）",
+                )
+                if (!started) return@launch
+                // 2) name / version
+                val nameOut = f.request("name")
+                val verOut = f.request("version")
+                val nameOk = nameOut is GtpOutcome.Reply && (nameOut as GtpOutcome.Reply).text.isNotBlank()
+                val verOk = verOut is GtpOutcome.Reply && (verOut as GtpOutcome.Reply).text.isNotBlank()
+                add("name/version", nameOk && verOk, "${(nameOut as? GtpOutcome.Reply)?.text ?: "?"} ${(verOut as? GtpOutcome.Reply)?.text ?: ""}".trim())
+                // 3) kata-list-params
+                val lp = f.request("kata-list-params")
+                val lpOk = lp is GtpOutcome.Reply && (lp as GtpOutcome.Reply).text.contains("maxVisits")
+                add("kata-list-params", lpOk, if (lpOk) "参数列表正常（含 maxVisits 等扩展参数）" else "未能获取参数列表")
+                // 4) 极短分析（约 100ms 后取消）
+                val framesBefore = _ui.value.analyzeFrames
+                val analyzeStarted = f.startAnalyze('B', intervalMs = 10, maxMoves = 1)
+                if (!analyzeStarted) {
+                    add("短分析+取消", false, "无法启动分析流（引擎状态 ${f.state}）")
+                    return@launch
+                }
+                kotlinx.coroutines.delay(700)
+                val cancelRes = f.cancelActive(1200)
+                val framesAfter = _ui.value.analyzeFrames
+                add(
+                    "短分析+取消",
+                    framesAfter > framesBefore || cancelRes != CancelResult.NotActive,
+                    "收到 $framesAfter 帧；取消结果 $cancelRes",
+                )
+                val allPass = checks.all { it.pass }
+                _wizard.update {
+                    it.copy(
+                        checkRunning = false,
+                        checkMessage = if (allPass) "自检全部通过！可以开始使用" else "存在未通过项，请按提示排查（详见调试页/诊断报告）",
+                        finished = allPass,
+                    )
+                }
+                if (allPass) prefs.edit().putBoolean("wizard_done", true).apply()
+            } finally {
+                wizardChecksRunning = false
+            }
+        }
     }
 
     // ------------------------------------------------------------ 模型导入与崩溃记录

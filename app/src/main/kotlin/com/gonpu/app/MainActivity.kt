@@ -21,6 +21,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -43,7 +44,12 @@ class MainActivity : ComponentActivity() {
         setContent {
             MaterialTheme(colorScheme = darkColorScheme()) {
                 Surface(modifier = Modifier.fillMaxSize()) {
+                    val wizardVisible by vm.wizardVisible.collectAsState()
                     var tab by rememberSaveable { mutableIntStateOf(0) }
+                    if (wizardVisible) {
+                        WizardScreen(vm, onClose = { tab = 3 })
+                        return@Surface
+                    }
                     Scaffold(
                         bottomBar = {
                             NavigationBar {

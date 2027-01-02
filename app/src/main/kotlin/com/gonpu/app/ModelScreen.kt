@@ -4,6 +4,8 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
@@ -20,6 +22,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
@@ -57,6 +60,8 @@ import com.gonpu.engine.EngineState
 fun ModelScreen(vm: DebugViewModel) {
     val ui by vm.ui.collectAsState()
     val models by vm.models.collectAsState()
+    val catalog by vm.catalog.collectAsState()
+    val downloads by vm.downloads.collectAsState()
     val scroll = rememberScrollState()
     var deleteTarget by remember { mutableStateOf<ModelEntry?>(null) }
     var tuneTarget by remember { mutableStateOf<ModelEntry?>(null) }
@@ -84,6 +89,10 @@ fun ModelScreen(vm: DebugViewModel) {
 
         EngineStatusRow(ui = ui, onStart = vm::start, alive = engineAlive, busy = ui.busy)
         Spacer(Modifier.height(6.dp))
+
+        // ---- 在线模型目录（PRD §5.2.3）----
+        OnlineCatalogSection(vm, catalog, downloads)
+        Spacer(Modifier.height(8.dp))
 
         // ---- 当前模型 ----
         Card(Modifier.fillMaxWidth()) {
@@ -433,4 +442,192 @@ fun ModelScreen(vm: DebugViewModel) {
 private val HUMAN_PROFILES: List<String> = run {
     val ranks = (20 downTo 1).map { "${it}k" } + (1..9).map { "${it}d" }
     ranks.flatMap { listOf("rank_$it", "preaz_$it") }
+}
+
+/** 在线模型目录：远端清单 + 下载任务（断点续传/蜂窝确认/失败重试）。 */
+@Composable
+private fun OnlineCatalogSection(
+    vm: DebugViewModel,
+    catalog: CatalogUiState,
+    downloads: Map<String, DownloadTaskUi>,
+) {
+    Card(Modifier.fillMaxWidth()) {
+        Column(Modifier.padding(10.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text("在线模型目录", fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+                Spacer(Modifier.weight(1f))
+                Text(
+                    when {
+                        catalog.fetching -> "拉取中…"
+                        catalog.entries.isEmpty() -> "未获取"
+                        catalog.fromCache -> "缓存版 · ${catalog.updatedAt}"
+                        else -> "更新于 ${catalog.updatedAt}"
+                    },
+                    fontSize = 10.sp,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                Text(
+                    " 刷新",
+                    fontSize = 12.sp,
+                    color = MaterialTheme.colorScheme.primary,
+                    modifier = Modifier.clickable { vm.refreshCatalog() }.padding(2.dp),
+                )
+            }
+            when {
+                catalog.error.isNotEmpty() -> {
+                    Spacer(Modifier.height(4.dp))
+                    Text(
+                        catalog.error,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.error,
+                    )
+                    Text(
+                        "重试 / 检查设置中的目录地址与镜像；已安装模型与对弈不受影响。",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+                catalog.entries.isEmpty() && !catalog.fetching -> {
+                    Spacer(Modifier.height(4.dp))
+                    Text(
+                        "目录暂不可用。可点「刷新」重试，或从下方「导入模型文件」导入。",
+                        style = MaterialTheme.typography.bodySmall,
+                    )
+                }
+            }
+            for (e in catalog.entries) {
+                val t = downloads[e.model.id]
+                Spacer(Modifier.height(8.dp))
+                Column(
+                    Modifier
+                        .fillMaxWidth()
+                        .background(MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.4f), RoundedCornerShape(8.dp))
+                        .padding(8.dp),
+                ) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text(e.model.name, fontSize = 13.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        if (e.installed) {
+                            Spacer(Modifier.width(4.dp))
+                            Text("已安装", fontSize = 10.sp, color = Color(0xFF4ADE80))
+                        } else if (e.isCurrentModel) {
+                            Spacer(Modifier.width(4.dp))
+                            Text("当前", fontSize = 10.sp, color = MaterialTheme.colorScheme.primary)
+                        }
+                        Spacer(Modifier.weight(1f))
+                        Text(fmtBytesLocal(e.model.totalBytes), fontSize = 11.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    }
+                    if (e.model.desc.isNotBlank()) {
+                        Text(
+                            e.model.desc,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                    Text(
+                        buildString {
+                            append(e.model.board)
+                            append(" · ")
+                            append(e.model.backend.uppercase())
+                            if (e.model.humanProfile) append(" · 需人味段位")
+                            if (e.model.needsForceMaxNNSize) append(" · 需大棋盘引擎")
+                        },
+                        fontSize = 10.sp,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    Spacer(Modifier.height(4.dp))
+                    when {
+                        t?.status == "downloading" || t?.status == "pending" || t?.status == "installing" -> {
+                            LinearProgressIndicator(
+                                progress = { if (t.totalBytes > 0) (t.doneBytes.toFloat() / t.totalBytes) else 0f },
+                                modifier = Modifier.fillMaxWidth().height(4.dp),
+                            )
+                            Spacer(Modifier.height(3.dp))
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                Text(
+                                    "${percentText(t.doneBytes, t.totalBytes)} · ${fmtBytesLocal(t.doneBytes)}/${fmtBytesLocal(t.totalBytes)} · ${speedText(t.speedBps)}" +
+                                        (if (t.fileCount > 1) " · ${t.fileIndex + 1}/${t.fileCount}" else ""),
+                                    fontSize = 10.sp,
+                                    fontFamily = FontFamily.Monospace,
+                                    modifier = Modifier.weight(1f),
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                                Text(
+                                    "取消",
+                                    fontSize = 11.sp,
+                                    color = MaterialTheme.colorScheme.error,
+                                    modifier = Modifier.clickable { vm.cancelDownload(e.model.id) }.padding(horizontal = 4.dp),
+                                )
+                            }
+                        }
+                        t?.status == "wait_confirm" -> {
+                            Text(t.message, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.tertiary)
+                            Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                                Text(
+                                    "继续下载",
+                                    fontSize = 12.sp,
+                                    color = MaterialTheme.colorScheme.primary,
+                                    modifier = Modifier.clickable { vm.confirmDownload(e.model.id) }.padding(2.dp),
+                                )
+                                Text(
+                                    "取消",
+                                    fontSize = 12.sp,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    modifier = Modifier.clickable { vm.cancelDownload(e.model.id) }.padding(2.dp),
+                                )
+                            }
+                        }
+                        t?.status == "failed" -> {
+                            Text("失败：${t.message}", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                            Text(
+                                "重试",
+                                fontSize = 12.sp,
+                                color = MaterialTheme.colorScheme.primary,
+                                modifier = Modifier.clickable { vm.downloadModel(e.model.id) }.padding(2.dp),
+                            )
+                        }
+                        t?.status == "cancelled" -> {
+                            Text(t.message, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            Text(
+                                "继续下载（断点续传）",
+                                fontSize = 12.sp,
+                                color = MaterialTheme.colorScheme.primary,
+                                modifier = Modifier.clickable { vm.downloadModel(e.model.id) }.padding(2.dp),
+                            )
+                        }
+                        t?.status == "done" -> {
+                            Text("安装完成 ✓", fontSize = 11.sp, color = Color(0xFF4ADE80))
+                        }
+                        e.installed -> {}
+                        else -> {
+                            Text(
+                                "下载并安装",
+                                fontSize = 12.sp,
+                                color = MaterialTheme.colorScheme.primary,
+                                fontWeight = FontWeight.SemiBold,
+                                modifier = Modifier.clickable { vm.downloadModel(e.model.id) }.padding(2.dp),
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+private fun fmtBytesLocal(v: Long): String = when {
+    v >= 1 shl 20 -> String.format(java.util.Locale.US, "%.1f MB", v / 1048576.0)
+    v >= 1000 -> String.format(java.util.Locale.US, "%.1f KB", v / 1024.0)
+    else -> "$v B"
+}
+
+private fun percentText(done: Long, total: Long): String = if (total > 0) "${done * 100 / total}%" else "0%"
+
+private fun speedText(bps: Long): String = when {
+    bps <= 0 -> "—"
+    bps >= 1_000_000 -> String.format("%.1f MB/s", bps / 1_000_000.0)
+    bps >= 1000 -> String.format("%.0f KB/s", bps / 1000.0)
+    else -> "$bps B/s"
 }

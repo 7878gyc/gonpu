@@ -36,6 +36,10 @@ data class AppSettings(
     val firstLoadTimeoutSec: Int = 300,
     /** 调试页日志显示级别：ERROR / WARN / INFO / ALL（仅 App 侧过滤）。 */
     val logLevel: String = "ERROR",
+    /** 模型目录地址（PRD §5.2.3，默认官方源，可在设置页修改）。 */
+    val catalogUrl: String = DEFAULT_CATALOG_URL,
+    /** 下载源/镜像前缀（替换原地址的 scheme://host；空 = 直连主源）。 */
+    val mirrorPrefix: String = "",
 ) {
     fun normalized(): AppSettings = copy(
         komi = (((komi * 2).roundToInt()) / 2.0).coerceIn(0.5, 15.5),
@@ -52,9 +56,15 @@ data class AppSettings(
         nnCachePow = nnCachePow.coerceIn(16, 22),
         firstLoadTimeoutSec = firstLoadTimeoutSec.coerceIn(120, 600),
         logLevel = if (logLevel in LOG_LEVELS) logLevel else "ERROR",
+        catalogUrl = catalogUrl.trim().takeIf { it.startsWith("http://") || it.startsWith("https://") }
+            ?: DEFAULT_CATALOG_URL,
+        mirrorPrefix = mirrorPrefix.trim().takeIf { it.startsWith("http://") || it.startsWith("https://") }
+            ?: "",
     )
 
     companion object {
+        /** 默认模型目录（随 GoNPU 仓库维护；可在设置页替换为自己的清单地址）。 */
+        const val DEFAULT_CATALOG_URL = "https://raw.githubusercontent.com/7878gyc/gonpu/main/models/models.json"
         val RULE_PRESETS = setOf("Chinese", "Japanese", "AGA", "NewZealand")
         val LOG_LEVELS = setOf("ERROR", "WARN", "INFO", "ALL")
         val INTERVALS_MS = listOf(50, 100, 200, 500)

@@ -1,0 +1,210 @@
+{
+  "schemaVersion": 1,
+  "updatedAt": "2026-12-30",
+  "models": [
+    {
+      "id": "kata1-b18c384nbt-snpe",
+      "name": "KataGo b18（SNPE 主力）",
+      "desc": "b18c384nbt，均衡主力模型，对弈/分析通用，速度与棋力平衡。",
+      "releaseTag": "0.1.0",
+      "board": "19x19",
+      "backend": "snpe",
+      "requires": ["snpe"],
+      "humanProfile": false,
+      "needsForceMaxNNSize": false,
+      "license": "KataGo 模型权重（见上游说明）；引擎 MIT",
+      "source": "Fly143/katago-npu-android release 0.1.0",
+      "files": [
+        {"name": "kata1-b18c384nbt-s9996604416-d4316597426.bin.gz", "size": 338836, "sha256": null, "urls": ["https://github.com/Fly143/katago-npu-android/releases/download/0.1.0/kata1-b18c384nbt-s9996604416-d4316597426.bin.gz"]},
+        {"name": "kata1-b18c384nbt-s9996604416-d4316597426.dlc", "size": 55693648, "sha256": null, "urls": ["https://github.com/Fly143/katago-npu-android/releases/download/0.1.0/kata1-b18c384nbt-s9996604416-d4316597426.dlc"]}
+      ]
+    },
+    {
+      "id": "kata1-b28c512nbt-snpe",
+      "name": "KataGo b28（SNPE 最强）",
+      "desc": "b28c512nbt，棋力最强的大模型，NPU 首次编译与加载耗时更长（约 151 MB）。",
+      "releaseTag": "0.1.0",
+      "board": "19x19",
+      "backend": "snpe",
+      "requires": ["snpe"],
+      "humanProfile": false,
+      "needsForceMaxNNSize": false,
+      "license": "KataGo 模型权重（见上游说明）；引擎 MIT",
+      "source": "Fly143/katago-npu-android release 0.1.0",
+      "files": [
+        {"name": "kata1-b28c512nbt-s13255194368-d5935380940.bin.gz", "size": 836580, "sha256": null, "urls": ["https://github.com/Fly143/katago-npu-android/releases/download/0.1.0/kata1-b28c512nbt-s13255194368-d5935380940.bin.gz"]},
+        {"name": "kata1-b28c512nbt-s13255194368-d5935380940.dlc", "size": 151448144, "sha256": null, "urls": ["https://github.com/Fly143/katago-npu-android/releases/download/0.1.0/kata1-b28c512nbt-s13255194368-d5935380940.dlc"]}
+      ]
+    },
+    {
+      "id": "kata1-tf3-b10c512-snpe",
+      "name": "TF3 b10（SNPE 轻量）",
+      "desc": "tf3-b10c512，轻量快速，适合先验证 NPU 链路（约 80 MB DLC）。",
+      "releaseTag": "0.1.0",
+      "board": "19x19",
+      "backend": "snpe",
+      "requires": ["snpe"],
+      "humanProfile": false,
+      "needsForceMaxNNSize": false,
+      "license": "KataGo 模型权重（见上游说明）；引擎 MIT",
+      "source": "Fly143/katago-npu-android release 0.1.0",
+      "files": [
+        {"name": "kata1-tf3-b10c512-s3203M-d5937M.bin.gz", "size": 136, "sha256": null, "urls": ["https://github.com/Fly143/katago-npu-android/releases/download/0.1.0/kata1-tf3-b10c512-s3203M-d5937M.bin.gz"]},
+        {"name": "kata1-tf3-b10c512-s3203M-d5937M.dlc", "size": 80648240, "sha256": null, "urls": ["https://github.com/Fly143/katago-npu-android/releases/download/0.1.0/kata1-tf3-b10c512-s3203M-d5937M.dlc"]}
+      ]
+    },
+    {
+      "id": "kata1-tf3-b11c768-snpe",
+      "name": "TF3 b11（SNPE 高棋力）",
+      "desc": "tf3-b11c768，tf3 系列棋力最强（约 179 MB DLC）。",
+      "releaseTag": "0.1.0",
+      "board": "19x19",
+      "backend": "snpe",
+      "requires": ["snpe"],
+      "humanProfile": false,
+      "needsForceMaxNNSize": false,
+      "license": "KataGo 模型权重（见上游说明）；引擎 MIT",
+      "source": "Fly143/katago-npu-android release 0.1.0",
+      "files": [
+        {"name": "kata1-tf3-b11c768-s12652M-d6659M.bin.gz", "size": 137, "sha256": null, "urls": ["https://github.com/Fly143/katago-npu-android/releases/download/0.1.0/kata1-tf3-b11c768-s12652M-d6659M.bin.gz"]},
+        {"name": "kata1-tf3-b11c768-s12652M-d6659M.dlc", "size": 179012656, "sha256": null, "urls": ["https://github.com/Fly143/katago-npu-android/releases/download/0.1.0/kata1-tf3-b11c768-s12652M-d6659M.dlc"]}
+      ]
+    },
+    {
+      "id": "kata9x9-b18-snpe",
+      "name": "KataGo 9 路专用（SNPE）",
+      "desc": "9×9 专用模型，只能用于 9 路棋盘（当前 App 仅 19 路，仅供收藏/后续版本使用）。",
+      "releaseTag": "0.1.0",
+      "board": "9x9",
+      "backend": "snpe",
+      "requires": ["snpe"],
+      "humanProfile": false,
+      "needsForceMaxNNSize": false,
+      "license": "KataGo 模型权重（见上游说明）；引擎 MIT",
+      "source": "Fly143/katago-npu-android release 0.1.0",
+      "files": [
+        {"name": "kata9x9-b18c384nbt-s6603587840-d252232394.bin.gz", "size": 338606, "sha256": null, "urls": ["https://github.com/Fly143/katago-npu-android/releases/download/0.1.0/kata9x9-b18c384nbt-s6603587840-d252232394.bin.gz"]},
+        {"name": "kata9x9-b18c384nbt-s6603587840-d252232394.dlc", "size": 55684424, "sha256": null, "urls": ["https://github.com/Fly143/katago-npu-android/releases/download/0.1.0/kata9x9-b18c384nbt-s6603587840-d252232394.dlc"]}
+      ]
+    },
+    {
+      "id": "m2-b28-snpe",
+      "name": "M2 大棋盘（SNPE）",
+      "desc": "M2 支持最大 50 路的大棋盘模型，19 路亦可使用；启动需开启「大棋盘引擎」（gtpForceMaxNNSize）。",
+      "releaseTag": "0.1.0",
+      "board": "19x19+",
+      "backend": "snpe",
+      "requires": ["snpe"],
+      "humanProfile": false,
+      "needsForceMaxNNSize": true,
+      "license": "KataGo 模型权重（见上游说明）；引擎 MIT",
+      "source": "Fly143/katago-npu-android release 0.1.0",
+      "files": [
+        {"name": "M2-b28c512nbt-s40190750-d164645490.bin.gz", "size": 836206, "sha256": null, "urls": ["https://github.com/Fly143/katago-npu-android/releases/download/0.1.0/M2-b28c512nbt-s40190750-d164645490.bin.gz"]},
+        {"name": "M2-b28c512nbt-s40190750-d164645490.dlc", "size": 152471576, "sha256": null, "urls": ["https://github.com/Fly143/katago-npu-android/releases/download/0.1.0/M2-b28c512nbt-s40190750-d164645490.dlc"]}
+      ]
+    },
+    {
+      "id": "humanv0-snpe",
+      "name": "HumanSL humanv0（SNPE 人味）",
+      "desc": "humanv0 人味模型，对弈风格拟人；启动必须在「模型」页选择人味段位（humanSLProfile）。",
+      "releaseTag": "0.1.0",
+      "board": "19x19",
+      "backend": "snpe",
+      "requires": ["snpe"],
+      "humanProfile": true,
+      "needsForceMaxNNSize": false,
+      "license": "KataGo humanv0 权重（见上游说明）；引擎 MIT",
+      "source": "Fly143/katago-npu-android release 0.1.0",
+      "files": [
+        {"name": "b18c384nbt-humanv0.bin.gz", "size": 473799, "sha256": null, "urls": ["https://github.com/Fly143/katago-npu-android/releases/download/0.1.0/b18c384nbt-humanv0.bin.gz"]},
+        {"name": "b18c384nbt-humanv0.dlc", "size": 56535752, "sha256": null, "urls": ["https://github.com/Fly143/katago-npu-android/releases/download/0.1.0/b18c384nbt-humanv0.dlc"]}
+      ]
+    },
+    {
+      "id": "kata1-b10c128-tflite",
+      "name": "KataGo b10（TFLite 极小）",
+      "desc": "b10c128，约 3 MB，TFLite 路线；需先导入 libtensorflowlite.so 与 libQnnTFLiteDelegate.so。",
+      "releaseTag": "0.1.0",
+      "board": "19x19",
+      "backend": "tflite",
+      "requires": ["tflite"],
+      "humanProfile": false,
+      "needsForceMaxNNSize": false,
+      "license": "KataGo 模型权重（见上游说明）；引擎 MIT",
+      "source": "Fly143/katago-npu-android release 0.1.0",
+      "files": [
+        {"name": "kata1-b10c128-s1141046784-d204142634.bin.gz", "size": 129834, "sha256": null, "urls": ["https://github.com/Fly143/katago-npu-android/releases/download/0.1.0/kata1-b10c128-s1141046784-d204142634.bin.gz"]},
+        {"name": "kata1-b10c128-s1141046784-d204142634.tflite", "size": 3116848, "sha256": null, "urls": ["https://github.com/Fly143/katago-npu-android/releases/download/0.1.0/kata1-b10c128-s1141046784-d204142634.tflite"]}
+      ]
+    },
+    {
+      "id": "kata1-b15c192-tflite",
+      "name": "KataGo b15（TFLite）",
+      "desc": "b15c192，约 10 MB，TFLite 路线。",
+      "releaseTag": "0.1.0",
+      "board": "19x19",
+      "backend": "tflite",
+      "requires": ["tflite"],
+      "humanProfile": false,
+      "needsForceMaxNNSize": false,
+      "license": "KataGo 模型权重（见上游说明）；引擎 MIT",
+      "source": "Fly143/katago-npu-android release 0.1.0",
+      "files": [
+        {"name": "kata1-b15c192-s1672170752-d466197061.bin.gz", "size": 173747, "sha256": null, "urls": ["https://github.com/Fly143/katago-npu-android/releases/download/0.1.0/kata1-b15c192-s1672170752-d466197061.bin.gz"]},
+        {"name": "kata1-b15c192-s1672170752-d466197061.tflite", "size": 10148736, "sha256": null, "urls": ["https://github.com/Fly143/katago-npu-android/releases/download/0.1.0/kata1-b15c192-s1672170752-d466197061.tflite"]}
+      ]
+    },
+    {
+      "id": "kata1-b20c256x2-tflite",
+      "name": "KataGo b20x2（TFLite）",
+      "desc": "b20c256x2 双束模型，约 24 MB，TFLite 路线。",
+      "releaseTag": "0.1.0",
+      "board": "19x19",
+      "backend": "tflite",
+      "requires": ["tflite"],
+      "humanProfile": false,
+      "needsForceMaxNNSize": false,
+      "license": "KataGo 模型权重（见上游说明）；引擎 MIT",
+      "source": "Fly143/katago-npu-android release 0.1.0",
+      "files": [
+        {"name": "kata1-b20c256x2-s5303129600-d1228401921.bin.gz", "size": 249476, "sha256": null, "urls": ["https://github.com/Fly143/katago-npu-android/releases/download/0.1.0/kata1-b20c256x2-s5303129600-d1228401921.bin.gz"]},
+        {"name": "kata1-b20c256x2-s5303129600-d1228401921.tflite", "size": 23837312, "sha256": null, "urls": ["https://github.com/Fly143/katago-npu-android/releases/download/0.1.0/kata1-b20c256x2-s5303129600-d1228401921.tflite"]}
+      ]
+    },
+    {
+      "id": "kata1-b40c256-tflite",
+      "name": "KataGo b40（TFLite 强）",
+      "desc": "b40c256，约 47 MB，TFLite 路线中棋力与体积均衡。",
+      "releaseTag": "0.1.0",
+      "board": "19x19",
+      "backend": "tflite",
+      "requires": ["tflite"],
+      "humanProfile": false,
+      "needsForceMaxNNSize": false,
+      "license": "KataGo 模型权重（见上游说明）；引擎 MIT",
+      "source": "Fly143/katago-npu-android release 0.1.0",
+      "files": [
+        {"name": "kata1-b40c256-s12860905472-d3197353276.bin.gz", "size": 257165, "sha256": null, "urls": ["https://github.com/Fly143/katago-npu-android/releases/download/0.1.0/kata1-b40c256-s12860905472-d3197353276.bin.gz"]},
+        {"name": "kata1-b40c256-s12860905472-d3197353276.tflite", "size": 47336320, "sha256": null, "urls": ["https://github.com/Fly143/katago-npu-android/releases/download/0.1.0/kata1-b40c256-s12860905472-d3197353276.tflite"]}
+      ]
+    },
+    {
+      "id": "kata1-b60c320-tflite",
+      "name": "KataGo b60（TFLite 最强）",
+      "desc": "b60c320，约 110 MB，TFLite 路线棋力最强。",
+      "releaseTag": "0.1.0",
+      "board": "19x19",
+      "backend": "tflite",
+      "requires": ["tflite"],
+      "humanProfile": false,
+      "needsForceMaxNNSize": false,
+      "license": "KataGo 模型权重（见上游说明）；引擎 MIT",
+      "source": "Fly143/katago-npu-android release 0.1.0",
+      "files": [
+        {"name": "kata1-b60c320-s8974867712-d3726032357.bin.gz", "size": 411661, "sha256": null, "urls": ["https://github.com/Fly143/katago-npu-android/releases/download/0.1.0/kata1-b60c320-s8974867712-d3726032357.bin.gz"]},
+        {"name": "kata1-b60c320-s8974867712-d3726032357.tflite", "size": 109705376, "sha256": null, "urls": ["https://github.com/Fly143/katago-npu-android/releases/download/0.1.0/kata1-b60c320-s8974867712-d3726032357.tflite"]}
+      ]
+    }
+  ]
+}

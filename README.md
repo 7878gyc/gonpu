@@ -17,7 +17,7 @@ Android NPU 引擎，arm64-v8a）。
 | M0 技术方案（EngineGateway） | ✅ [docs/TECH-M0-EngineGateway.md](docs/TECH-M0-EngineGateway.md) |
 | 工程骨架 + CI（本仓库起点） | ✅ Android 骨架（Kotlin + Compose）、`:engine` 纯 Kotlin 模块、GitHub Actions |
 | M0 实现（引擎接入层） | ✅ 代码完成：核心层 + **App 调试页**；🧪 部分真机核对已完成（2009/分析命令已修） |
-| M1 界面 | 🚧 第六版：分析主页对齐 zhizi-web + 实时速度 visits/s + 模型页（默认模型/自动调优 genconfig/HumanSL）+ **设置页（PRD §5.7 全套，持久化）** + **对局增强（执黑/执白/让子/贴目/规则/双人/终局估计/AI 时间与访问数档）** + **棋谱库（自动保存/草稿/导入/打开/删除）**；待真机验证 |
+| M1 界面 | 🚧 第七版：**首次启动向导（PRD §5.1 五步：欢迎/设备检测/路线选择/模型获取/启动自检，可跳过可在设置重跑）** + **模型在线目录与下载器（§5.2.3：远端 models.json + ETag 缓存回退 + 镜像 + 断点续传 + 蜂窝确认 + 原子入库）**；其余同第六版；待真机验证 |
 
 产品定位、功能范围与验收标准见 PRD；M0 的目标与真机核对清单见技术方案 §13。
 
@@ -117,6 +117,29 @@ M0 已按技术方案 §3 落地核心接口（`EngineFacade` / `GtpSession` / `
 - **入口**：模型库 → 模型页；调试与运行库 → 开发者工具箱（带返回按钮）。
 - **关于**：版本、非官方声明与开源许可（MIT / Apache-2.0）、隐私说明；**恢复默认设置**。
 - 所有设置持久化在 `SharedPreferences("gonpu")`，重启 App 保留；诊断报告附带调优/默认模型信息。
+
+### 首次启动向导（PRD §5.1）
+
+- 新安装且未配置模型时自动进入；底栏五个页签之外的全屏覆盖层，左上角「退出（仅浏览）」可随时离开，设置页可「重新运行首次启动向导」。
+- 五步：**欢迎**（兼容性概要，可跳过）→ **设备检测**（系统/机型/ABI/SoC/运行库/TF Lite 状态，即时显示）→
+  **路线选择**（DLC/SNPE、TFLite/QNN、仅 CPU Eigen；缺运行库的路线标红但可选，之后补库）→
+  **获取模型**（目录按所选路线过滤，在线下载带进度/速度/取消/续传，蜂窝网络需确认；或 SAF 导入本地模型）→
+  **启动自检**（启动引擎 → `name`/`version` → `kata-list-params` → 极短分析后取消；全绿自动标记完成，失败逐项给出细节）。
+- 首次编译期间显示"首次加载 NPU 模型通常需要 1–2 分钟"提示；自检通过后不再自动出现。
+
+### 模型在线目录与下载（PRD §5.2.3）
+
+- **目录来源**：远端 `models.json`（默认源为 <https://raw.githubusercontent.com/7878gyc/gonpu/main/models/models.json>，
+  即本仓库 `models/models.json`，随版本维护；可在设置页替换）。冷启动后台拉取一次；「模型」页顶部「在线模型目录」可随时刷新。
+- **缓存与回退**：请求带 `If-None-Match`（ETag），304 沿用缓存并标注"缓存版"；失败一律回退本地缓存且**不清空**，
+  无缓存显示"目录暂不可用：…（重试 / 检查目录地址）"；已安装模型的下载/对弈不依赖目录。
+- **清单字段**：`schemaVersion`/`updatedAt`/`models[]`（id/name/desc/releaseTag/board/backend/requires/humanProfile/
+  needsForceMaxNNSize/files[name,size,sha256,urls 主源+镜像]/license/source）；`schemaVersion` 高于 App 时提示更新并只读展示缓存。
+- **下载**：顺序队列；HTTP Range 断点续传（`.part` 保留）；大小 + sha256（清单提供时）+ gzip/ELF 魔数校验；
+  全部文件成功才原子入库到 `files/models/`，任一失败不留半成品包；显示进度/速度/文件序号；蜂窝网络需确认后开始；
+  取消保留断点，重新下载从上次进度继续；镜像前缀对清单与文件下载均生效（设置页可配）。
+- **默认清单**：包含上游 release 0.1.0 的 12 个模型包（SNPE 7 个：b18/b28/tf3-b10/tf3-b11/9 路/M2/humanv0；
+  TFLite 5 个：b10/b15/b20/b40/b60），精确大小与下载地址随清单下发。
 
 ### 模型页与 HumanSL
 

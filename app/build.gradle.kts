@@ -14,8 +14,8 @@ android {
         applicationId = "com.gonpu.app"
         minSdk = 29
         targetSdk = 35
-        versionCode = 9
-        versionName = "0.8.0-m1"
+        versionCode = 10
+        versionName = "0.9.0-m1"
 
         ndk {
             // 引擎只有 arm64-v8a 产物

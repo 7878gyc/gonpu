@@ -23,6 +23,7 @@ import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Card
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -50,6 +51,8 @@ fun SettingsScreen(vm: DebugViewModel, onOpenModels: () -> Unit, onOpenDebug: ()
     val s by vm.settings.collectAsState()
     val scroll = rememberScrollState()
     var confirmReset by remember { mutableStateOf(false) }
+    var catalogUrlDraft by remember(s.catalogUrl) { mutableStateOf(s.catalogUrl) }
+    var mirrorDraft by remember(s.mirrorPrefix) { mutableStateOf(s.mirrorPrefix) }
 
     Column(
         modifier = Modifier
@@ -201,6 +204,50 @@ fun SettingsScreen(vm: DebugViewModel, onOpenModels: () -> Unit, onOpenDebug: ()
             )
         }
 
+        SettingsCard("模型目录与下载（PRD §5.2.3）") {
+            Text(
+                "目录与文件下载都支持镜像前缀（替换地址的 scheme://host）。",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            Spacer(Modifier.height(6.dp))
+            OutlinedTextField(
+                value = catalogUrlDraft,
+                onValueChange = { catalogUrlDraft = it },
+                label = { Text("模型目录地址（models.json）", fontSize = 11.sp) },
+                textStyle = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
+                singleLine = true,
+                modifier = Modifier.fillMaxWidth(),
+            )
+            Spacer(Modifier.height(4.dp))
+            OutlinedTextField(
+                value = mirrorDraft,
+                onValueChange = { mirrorDraft = it },
+                label = { Text("镜像前缀（可空，如 https://mirror.example.com/gh/）", fontSize = 11.sp) },
+                textStyle = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
+                singleLine = true,
+                modifier = Modifier.fillMaxWidth(),
+            )
+            Spacer(Modifier.height(6.dp))
+            Row(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.fillMaxWidth()) {
+                OutlinedButton(
+                    onClick = {
+                        vm.updateSettings(s.copy(catalogUrl = catalogUrlDraft.trim(), mirrorPrefix = mirrorDraft.trim()))
+                    },
+                    modifier = Modifier.weight(1f),
+                    contentPadding = PaddingValues(vertical = 4.dp),
+                ) { Text("保存", fontSize = 12.sp) }
+                OutlinedButton(
+                    onClick = {
+                        vm.updateSettings(s.copy(catalogUrl = catalogUrlDraft.trim(), mirrorPrefix = mirrorDraft.trim()))
+                        vm.refreshCatalog()
+                    },
+                    modifier = Modifier.weight(1f),
+                    contentPadding = PaddingValues(vertical = 4.dp),
+                ) { Text("保存并刷新目录", fontSize = 12.sp) }
+            }
+        }
+
         SettingsCard("入口") {
             Row(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.fillMaxWidth()) {
                 OutlinedButton(
@@ -214,8 +261,13 @@ fun SettingsScreen(vm: DebugViewModel, onOpenModels: () -> Unit, onOpenDebug: ()
                     contentPadding = PaddingValues(horizontal = 4.dp, vertical = 4.dp),
                 ) { Text("调试与运行库", fontSize = 12.sp) }
             }
+            Spacer(Modifier.height(6.dp))
+            OutlinedButton(
+                onClick = { vm.startWizardOver() },
+                modifier = Modifier.fillMaxWidth(),
+                contentPadding = PaddingValues(vertical = 4.dp),
+            ) { Text("重新运行首次启动向导", fontSize = 12.sp) }
         }
-
         SettingsCard("关于") {
             Text("GoNPU ${BuildConfig.VERSION_NAME}", fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
             Spacer(Modifier.height(2.dp))
