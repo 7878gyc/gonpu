@@ -35,6 +35,8 @@ import com.gonpu.engine.game.Stone
 import com.gonpu.engine.game.TreeRow
 import com.gonpu.engine.analyze.RootInfo
 import com.gonpu.engine.gtp.GtpOutcome
+import com.gonpu.engine.log.LogEntry
+import com.gonpu.engine.log.LogLevel
 import com.gonpu.engine.gtp.StreamEnd
 import com.gonpu.engine.model.ModelValidator
 import com.gonpu.engine.model.ValidationResult
@@ -54,6 +56,7 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
 
 /** M0 调试页的全部 UI 状态（单一 StateFlow，线程安全更新）。 */
 data class DebugUiState(
@@ -102,6 +105,9 @@ data class GameUiState(
     val moveCount: Int = 0,
     val humanColor: Int = 1,
     val aiSeconds: Int = 10,
+    val aiMode: String = "time",
+    val aiVisits: Int = 1000,
+    val twoPlayer: Boolean = false,
     val aiThinking: Boolean = false,
     val analyzeOn: Boolean = true,
     val showOwnership: Boolean = false,
@@ -109,6 +115,8 @@ data class GameUiState(
     val busy: Boolean = false,
     val status: String = "",
     val result: String? = null,
+    /** 终局估计文案（「结束数子」后弹出确认）；null 表示无。 */
+    val estimate: String? = null,
 )
 
 /** 分析流请求的候选数（zhizi-web 变化图展示前 15 个选点）。 */
@@ -131,6 +139,7 @@ data class AnalysisUiState(
     val analyzeOn: Boolean = true,
     val showOwnership: Boolean = false,
     val showCandidates: Boolean = true,
+    val candidateCount: Int = 5,
     val canPrev: Boolean = false,
     val canNext: Boolean = false,
     val branchIndex: Int = 1,
@@ -167,6 +176,16 @@ data class ModelEntry(
     val tunedSummary: String = "",
 )
 
+/** 棋谱库条目（files/sgfs 目录下的 .sgf 文件）。 */
+data class SgfEntry(
+    val file: File,
+    val name: String,
+    val moves: Int,
+    val date: String,
+    val result: String,
+    val isDraft: Boolean,
+)
+
 /**
  * M0 调试页 ViewModel：把 [EngineFacade] 接到 Android 环境（nativeLibraryDir / filesDir /
  * 外部 files 目录），所有阻塞调用都放在 IO 线程，回调统一汇入 [ui]。
@@ -180,7 +199,7 @@ class DebugViewModel(app: Application) : AndroidViewModel(app) {
     private var facade: EngineFacade? = null
 
     @Volatile
-    private var facadeFast: Boolean? = null
+    private var facadeKey: String? = null
 
     private var warmStartAtMs: Long = -1L
     private val gtpLock = Any()
@@ -228,6 +247,18 @@ class DebugViewModel(app: Application) : AndroidViewModel(app) {
 
     private val prefs = app.getSharedPreferences("gonpu", Context.MODE_PRIVATE)
 
+    // ---- 设置（PRD §5.7） ----
+    private val _settings = MutableStateFlow(loadSettings())
+    val settings: StateFlow<AppSettings> = _settings
+
+    // ---- 棋谱库 ----
+    private val _sgfs = MutableStateFlow<List<SgfEntry>>(emptyList())
+    val sgfs: StateFlow<List<SgfEntry>> = _sgfs
+    private var currentHandicap = 0
+    private var gameKomi = 7.5
+    private var gameRules = "Chinese"
+    private var lastDraftMoves = -1
+
     // ---- 实时速度（visits/s）----
     @Volatile
     private var lastAnalyzeVisits: Int = -1
@@ -265,8 +296,91 @@ class DebugViewModel(app: Application) : AndroidViewModel(app) {
         refreshModelSummary()
         refreshRuntimeStatus()
         refreshModels()
+        val st = _settings.value
+        _analysis.update { it.copy(showOwnership = st.showOwnership, candidateCount = st.candidateCount) }
+        _game.update {
+            it.copy(
+                humanColor = st.playerColor,
+                aiSeconds = st.aiSeconds,
+                aiMode = st.aiMode,
+                aiVisits = st.aiVisits,
+                twoPlayer = st.twoPlayer,
+            )
+        }
+        refreshSgfs()
         startTicker()
     }
+
+    // ------------------------------------------------------------ 设置读写
+
+    private fun loadSettings(): AppSettings {
+        val d = AppSettings()
+        fun dbl(k: String, def: Double): Double = prefs.getString(k, null)?.toDoubleOrNull() ?: def
+        fun int(k: String, def: Int): Int = prefs.getString(k, null)?.toIntOrNull() ?: def
+        fun bool(k: String, def: Boolean): Boolean = prefs.getString(k, null)?.toBooleanStrictOrNull() ?: def
+        fun str(k: String, def: String): String = prefs.getString(k, null) ?: def
+        return AppSettings(
+            komi = dbl("s_komi", d.komi),
+            rules = str("s_rules", d.rules),
+            playerColor = int("s_playerColor", d.playerColor),
+            handicap = int("s_handicap", d.handicap),
+            twoPlayer = bool("s_twoPlayer", d.twoPlayer),
+            aiMode = str("s_aiMode", d.aiMode),
+            aiSeconds = int("s_aiSeconds", d.aiSeconds),
+            aiVisits = int("s_aiVisits", d.aiVisits),
+            analyzeIntervalMs = int("s_analyzeIntervalMs", d.analyzeIntervalMs),
+            candidateCount = int("s_candidateCount", d.candidateCount),
+            showOwnership = bool("s_showOwnership", d.showOwnership),
+            pvLength = int("s_pvLength", d.pvLength),
+            threads = int("s_threads", d.threads),
+            nnCachePow = int("s_nnCachePow", d.nnCachePow),
+            pondering = bool("s_pondering", d.pondering),
+            firstLoadTimeoutSec = int("s_firstLoadTimeoutSec", d.firstLoadTimeoutSec),
+            logLevel = str("s_logLevel", d.logLevel),
+        ).normalized()
+    }
+
+    private fun saveSettings(s: AppSettings) {
+        prefs.edit()
+            .putString("s_komi", s.komi.toString())
+            .putString("s_rules", s.rules)
+            .putString("s_playerColor", s.playerColor.toString())
+            .putString("s_handicap", s.handicap.toString())
+            .putString("s_twoPlayer", s.twoPlayer.toString())
+            .putString("s_aiMode", s.aiMode)
+            .putString("s_aiSeconds", s.aiSeconds.toString())
+            .putString("s_aiVisits", s.aiVisits.toString())
+            .putString("s_analyzeIntervalMs", s.analyzeIntervalMs.toString())
+            .putString("s_candidateCount", s.candidateCount.toString())
+            .putString("s_showOwnership", s.showOwnership.toString())
+            .putString("s_pvLength", s.pvLength.toString())
+            .putString("s_threads", s.threads.toString())
+            .putString("s_nnCachePow", s.nnCachePow.toString())
+            .putString("s_pondering", s.pondering.toString())
+            .putString("s_firstLoadTimeoutSec", s.firstLoadTimeoutSec.toString())
+            .putString("s_logLevel", s.logLevel)
+            .apply()
+    }
+
+    /** 更新设置并持久化；引擎相关项（线程/cache/pondering/PV/超时）在下次启动生效。 */
+    fun updateSettings(new: AppSettings) {
+        val s = new.normalized()
+        saveSettings(s)
+        _settings.value = s
+        _analysis.update { it.copy(showOwnership = s.showOwnership, candidateCount = s.candidateCount) }
+        _game.update {
+            it.copy(
+                humanColor = s.playerColor,
+                aiSeconds = s.aiSeconds,
+                aiMode = s.aiMode,
+                aiVisits = s.aiVisits,
+                twoPlayer = s.twoPlayer,
+            )
+        }
+        refreshLogs()
+    }
+
+    fun resetSettings() = updateSettings(AppSettings())
 
     // ------------------------------------------------------------ 表单输入
 
@@ -432,7 +546,7 @@ class DebugViewModel(app: Application) : AndroidViewModel(app) {
         if (!gameStarted) newMatch()
     }
 
-    /** 开新局：清空本地棋局 + 重置引擎棋盘 + 启动分析流。 */
+    /** 开新局：清空本地棋局 + 重置引擎棋盘（按设置贴目/规则/让子/执子）+ 启动分析流。 */
     fun newMatch() {
         viewModelScope.launch(Dispatchers.IO) {
             gameMutex.withLock {
@@ -443,19 +557,44 @@ class DebugViewModel(app: Application) : AndroidViewModel(app) {
                     }
                     return@withLock
                 }
-                _game.update { it.copy(busy = true, result = null, status = "开始新局…", aiThinking = false) }
+                _game.update { it.copy(busy = true, result = null, estimate = null, status = "开始新局…", aiThinking = false) }
                 try {
                     gameGeneration++
                     stopActiveLocked(f)
+                    if (gameStarted && goGame.moveCount > 0 && _game.value.result == null) {
+                        saveGameToLibraryLocked("?") // 上一局未完成也存入棋谱库
+                    } else if (gameStarted && goGame.moveCount > 0) {
+                        File(sgfsDir(), "_draft.sgf").delete()
+                    }
+                    val st = _settings.value
+                    gameKomi = st.komi
+                    gameRules = st.rules
+                    currentHandicap = st.handicap.coerceIn(0, 9)
                     goGame = GoGame()
                     if (!resetBoardLocked(f)) {
                         _game.update { it.copy(status = "初始化棋盘失败：引擎无响应") }
                         return@withLock
                     }
+                    if (currentHandicap > 0) {
+                        val pts = lastHandicapVertices.mapNotNull { Coord.fromGtp(it) }
+                        if (pts.isNotEmpty()) goGame.setupStones(pts, Stone.BLACK, Stone.WHITE)
+                    }
                     gameStarted = true
+                    lastDraftMoves = -1
                     _ui.update { it.copy(analyzeFrames = 0, analyze = null, lastAnalyzeEnd = "", lastTerminal = "") }
-                    publishLocked(status = "新局开始：你执黑先行，点击棋盘落子")
-                    startAnalysisLocked(f)
+                    val startMsg = buildString {
+                        append("新局开始：")
+                        if (st.twoPlayer) append("双人对弈，黑方先行")
+                        else append("你执").append(if (st.playerColor == 2) "白" else "黑")
+                        if (st.handicap > 0) append(" · 让 ${st.handicap} 子（白先）")
+                        append(" · 贴 ").append(formatKomi(st.komi)).append(" · ").append(st.rules)
+                    }
+                    publishLocked(status = startMsg, result = null, estimate = null)
+                    if (!isHumanTurn(goGame.sideToMove.code)) {
+                        launchAiLocked(f)
+                    } else {
+                        startAnalysisLocked(f)
+                    }
                 } finally {
                     _game.update { it.copy(busy = false) }
                 }
@@ -475,7 +614,7 @@ class DebugViewModel(app: Application) : AndroidViewModel(app) {
             _game.update { it.copy(status = "AI 思考中，请稍候（可点「取消思考」）") }
             return
         }
-        if (g.toMove != g.humanColor) {
+        if (!g.twoPlayer && g.toMove != g.humanColor) {
             _game.update { it.copy(status = "现在轮到 AI 落子") }
             return
         }
@@ -504,7 +643,7 @@ class DebugViewModel(app: Application) : AndroidViewModel(app) {
                 }
                 appendGtp("→ play ${mv.color.gtp} $vertex")
                 publishLocked(status = "${stoneName(mv.color)} $vertex（第 ${goGame.moveCount} 手）")
-                if (goGame.sideToMove.code != _game.value.humanColor) {
+                if (!isHumanTurn(goGame.sideToMove.code)) {
                     launchAiLocked(f)
                 } else {
                     startAnalysisLocked(f)
@@ -517,7 +656,7 @@ class DebugViewModel(app: Application) : AndroidViewModel(app) {
     fun passMove() {
         val g = _game.value
         if (g.busy || g.aiThinking || g.result != null) return
-        if (g.toMove != g.humanColor) {
+        if (!g.twoPlayer && g.toMove != g.humanColor) {
             _game.update { it.copy(status = "现在轮到 AI，不能替它停一手") }
             return
         }
@@ -538,7 +677,17 @@ class DebugViewModel(app: Application) : AndroidViewModel(app) {
                 }
                 goGame.pass()
                 publishLocked(status = "${stoneName(color)} 停一手")
-                if (goGame.sideToMove.code != _game.value.humanColor) launchAiLocked(f) else startAnalysisLocked(f)
+                if (isHumanTurn(goGame.sideToMove.code)) {
+                    if (twoPasses()) {
+                        val est = computeEstimateLocked()
+                        _game.update { it.copy(estimate = "双方连续停一手 · $est", status = "双方连续停一手：$est") }
+                        stopActiveLocked(f)
+                    } else {
+                        startAnalysisLocked(f)
+                    }
+                } else {
+                    launchAiLocked(f)
+                }
             }
         }
     }
@@ -560,14 +709,17 @@ class DebugViewModel(app: Application) : AndroidViewModel(app) {
                 gameGeneration++
                 stopActiveLocked(f)
                 _game.update { it.copy(aiThinking = false, result = null, status = "悔棋…") }
-                val steps = (if (goGame.sideToMove.code == _game.value.humanColor) 2 else 1)
-                    .coerceAtMost(goGame.moveCount)
+                val steps = when {
+                    _settings.value.twoPlayer -> 1
+                    goGame.sideToMove.code == humanColor() -> 2
+                    else -> 1
+                }.coerceAtMost(goGame.moveCount)
                 repeat(steps) {
                     val out = f.request("undo")
                     if (out is GtpOutcome.Reply) goGame.undo()
                 }
-                publishLocked(status = "已悔棋（第 ${goGame.moveCount} 手）", result = null)
-                if (goGame.sideToMove.code != _game.value.humanColor) {
+                publishLocked(status = "已悔棋（第 ${goGame.moveCount} 手）", result = null, estimate = null)
+                if (!isHumanTurn(goGame.sideToMove.code)) {
                     launchAiLocked(f)
                 } else {
                     startAnalysisLocked(f)
@@ -585,7 +737,11 @@ class DebugViewModel(app: Application) : AndroidViewModel(app) {
                 gameGeneration++
                 if (f != null) stopActiveLocked(f)
                 _game.update { it.copy(aiThinking = false) }
-                publishLocked(status = "你已认输", result = "你已认输，白棋胜")
+                val human = humanColor()
+                val re = if (human == 1) "W+R" else "B+R"
+                val winner = if (human == 1) "白" else "黑"
+                publishLocked(status = "你已认输", result = "你已认输，${winner}棋胜", estimate = null)
+                saveGameToLibraryLocked(re)
             }
         }
     }
@@ -600,7 +756,11 @@ class DebugViewModel(app: Application) : AndroidViewModel(app) {
                     _game.update { it.copy(status = "引擎未就绪") }
                     return@withLock
                 }
-                if (goGame.sideToMove.code == _game.value.humanColor) {
+                if (_settings.value.twoPlayer) {
+                    _game.update { it.copy(status = "双人对弈不需要 AI 落子") }
+                    return@withLock
+                }
+                if (goGame.sideToMove.code == humanColor()) {
                     _game.update { it.copy(status = "现在轮到你落子") }
                     return@withLock
                 }
@@ -641,7 +801,86 @@ class DebugViewModel(app: Application) : AndroidViewModel(app) {
 
     fun toggleCandidates() = _game.update { it.copy(showCandidates = !it.showCandidates) }
 
-    fun setAiSeconds(sec: Int) = _game.update { it.copy(aiSeconds = sec.coerceIn(1, 60)) }
+    fun setAiSeconds(sec: Int) = updateSettings(_settings.value.copy(aiSeconds = sec.coerceIn(1, 60)))
+
+    fun setAiVisits(visits: Int) = updateSettings(_settings.value.copy(aiVisits = visits.coerceIn(50, 100000)))
+
+    fun setAiMode(mode: String) =
+        updateSettings(_settings.value.copy(aiMode = if (mode == "visits") "visits" else "time"))
+
+    // ---- 终局估计（仅展示估计结果，不做精确数子） ----
+
+    fun requestEndEstimate() {
+        if (_game.value.result != null || _game.value.busy) return
+        viewModelScope.launch(Dispatchers.IO) {
+            gameMutex.withLock {
+                val est = computeEstimateLocked()
+                _game.update { it.copy(estimate = est, status = "终局估计：$est（确认结束 或 继续下）") }
+                stopActiveLockedIf(facade)
+            }
+        }
+    }
+
+    fun confirmEnd() {
+        viewModelScope.launch(Dispatchers.IO) {
+            gameMutex.withLock {
+                val est = _game.value.estimate ?: computeEstimateLocked()
+                gameGeneration++
+                _game.update { it.copy(aiThinking = false) }
+                publishLocked(status = "对局结束", result = est, estimate = null)
+                saveGameToLibraryLocked(estimateToRe(est))
+            }
+        }
+    }
+
+    fun dismissEstimate() {
+        if (_game.value.estimate == null) return
+        _game.update { it.copy(estimate = null, status = "继续对弈") }
+        val f = facade ?: return
+        viewModelScope.launch(Dispatchers.IO) {
+            gameMutex.withLock {
+                if (f.state is EngineState.Ready && _game.value.result == null && _game.value.analyzeOn) {
+                    startAnalysisLocked(f)
+                }
+            }
+        }
+    }
+
+    private fun stopActiveLockedIf(f: EngineFacade?) {
+        if (f != null) stopActiveLocked(f)
+    }
+
+    private fun computeEstimateLocked(): String {
+        val lead = _ui.value.analyze?.rootScoreLead
+        if (lead != null) {
+            val stm = goGame.sideToMove
+            val blackLead = if (stm == Stone.BLACK) lead else -lead
+            return if (blackLead >= 0) String.format(Locale.US, "黑领先 %.1f 目", blackLead)
+            else String.format(Locale.US, "白领先 %.1f 目", -blackLead)
+        }
+        return "暂无分析数据（等分析跑一会儿再试，或继续下）"
+    }
+
+    private fun estimateToRe(est: String): String = when {
+        est.contains("黑领先") -> "B+" + (Regex("([0-9.]+)").find(est)?.value ?: "")
+        est.contains("白领先") -> "W+" + (Regex("([0-9.]+)").find(est)?.value ?: "")
+        else -> "?"
+    }
+
+    private fun twoPasses(): Boolean {
+        val m = goGame.moves
+        return m.size >= 2 &&
+            m[m.size - 1].vertex.equals("pass", true) &&
+            m[m.size - 2].vertex.equals("pass", true)
+    }
+
+    private fun humanColor(): Int = if (_settings.value.playerColor == 2) 2 else 1
+
+    private fun isHumanTurn(sideCode: Int): Boolean =
+        _settings.value.twoPlayer || sideCode == humanColor()
+
+    private fun formatKomi(v: Double): String =
+        if (v == v.toLong().toDouble()) String.format(Locale.US, "%.1f", v) else v.toString()
 
     // ---- 对弈内部工具 ----
 
@@ -654,9 +893,22 @@ class DebugViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
+    private var lastHandicapVertices: List<String> = emptyList()
+
     private fun resetBoardLocked(f: EngineFacade): Boolean {
-        for (cmd in listOf("boardsize 19", "clear_board", "komi 7.5", "kata-set-rules Chinese")) {
+        for (cmd in listOf(
+            "boardsize 19",
+            "clear_board",
+            "komi ${formatKomi(gameKomi)}",
+            "kata-set-rules $gameRules",
+        )) {
             if (f.request(cmd) !is GtpOutcome.Reply) return false
+        }
+        lastHandicapVertices = emptyList()
+        if (currentHandicap > 0) {
+            val out = f.request("fixed_handicap $currentHandicap")
+            if (out !is GtpOutcome.Reply) return false
+            lastHandicapVertices = out.text.split(Regex("\\s+")).filter { it.isNotBlank() }
         }
         return true
     }
@@ -665,6 +917,7 @@ class DebugViewModel(app: Application) : AndroidViewModel(app) {
         status: String? = null,
         result: String? = _game.value.result,
         aiThinking: Boolean = _game.value.aiThinking,
+        estimate: String? = _game.value.estimate,
     ) {
         val snap = goGame.snapshot()
         _game.update {
@@ -676,11 +929,18 @@ class DebugViewModel(app: Application) : AndroidViewModel(app) {
                 capturedByBlack = snap.blackCaptured,
                 capturedByWhite = snap.whiteCaptured,
                 moveCount = snap.moveCount,
+                humanColor = humanColor(),
+                aiSeconds = _settings.value.aiSeconds,
+                aiMode = _settings.value.aiMode,
+                aiVisits = _settings.value.aiVisits,
+                twoPlayer = _settings.value.twoPlayer,
                 status = status ?: it.status,
                 result = result,
                 aiThinking = aiThinking,
+                estimate = estimate,
             )
         }
+        saveDraftIfNeededLocked()
     }
 
     private fun startAnalysisLocked(f: EngineFacade) {
@@ -688,17 +948,28 @@ class DebugViewModel(app: Application) : AndroidViewModel(app) {
         if (!g.analyzeOn || g.result != null) return
         if (f.state !is EngineState.Ready) return
         val color = goGame.sideToMove.gtp
-        if (f.startAnalyze(color, intervalMs = 100, maxMoves = 5)) {
-            appendGtp("→ kata-analyze $color 10 …")
+        val interval = _settings.value.analyzeIntervalMs
+        if (f.startAnalyze(color, intervalMs = interval, maxMoves = 5)) {
+            appendGtp("→ kata-analyze $color ${interval / 10} …")
         }
     }
 
     /** 调用方需持有 [gameMutex]。 */
     private fun launchAiLocked(f: EngineFacade) {
         val aiColor = goGame.sideToMove
-        val sec = _game.value.aiSeconds.coerceIn(1, 60)
-        // 每步思考上限：用 absolute 重置该方时钟（否则引擎用默认 1s+5×5s 的回落时限）
-        f.request("kata-time_settings absolute $sec")
+        val st = _settings.value
+        val limitText: String
+        if (st.aiMode == "visits") {
+            f.request("kata-time_settings none")
+            val r = f.request("kata-set-param maxVisits ${st.aiVisits.coerceIn(50, 100000)}")
+            if (r !is GtpOutcome.Reply) appendGtp("设置 maxVisits 失败: ${formatOutcome(r)}")
+            limitText = "${st.aiVisits} visits"
+        } else {
+            val sec = st.aiSeconds.coerceIn(1, 60)
+            f.request("kata-set-param maxVisits") // 重置回内置默认
+            f.request("kata-time_settings absolute $sec")
+            limitText = "每步上限 ${sec}s"
+        }
         _ui.update { it.copy(analyzeFrames = 0, analyze = null, lastAnalyzeEnd = "") }
         resetAnalyzeSpeed()
         val gen = gameGeneration
@@ -713,7 +984,7 @@ class DebugViewModel(app: Application) : AndroidViewModel(app) {
             publishLocked(status = "AI 搜索启动失败（引擎未就绪）")
         } else {
             appendGtp("→ kata-search_analyze_cancellable ${aiColor.gtp} 10 …")
-            publishLocked(status = "${stoneName(aiColor)} 思考中…（每步上限 ${sec}s）", aiThinking = true)
+            publishLocked(status = "${stoneName(aiColor)} 思考中…（$limitText）", aiThinking = true)
         }
     }
 
@@ -736,16 +1007,24 @@ class DebugViewModel(app: Application) : AndroidViewModel(app) {
                             when {
                                 vertex.equals("resign", true) -> {
                                     val winner = if (aiColor == Stone.BLACK) "白" else "黑"
+                                    val re = if (aiColor == Stone.BLACK) "W+R" else "B+R"
                                     publishLocked(
                                         status = "${stoneName(aiColor)} 认输",
                                         result = "${stoneName(aiColor)}认输，${winner}棋胜",
+                                        estimate = null,
                                     )
+                                    saveGameToLibraryLocked(re)
                                 }
                                 vertex.equals("pass", true) -> {
                                     f?.request("play ${aiColor.gtp} pass")
                                     goGame.pass()
                                     publishLocked(status = "${stoneName(aiColor)} 停一手")
-                                    afterAiMoveLocked(f)
+                                    if (twoPasses()) {
+                                        val est = computeEstimateLocked()
+                                        _game.update { it.copy(estimate = "双方连续停一手 · $est", status = "双方连续停一手：$est") }
+                                    } else {
+                                        afterAiMoveLocked(f)
+                                    }
                                 }
                                 else -> {
                                     val p = Coord.fromGtp(vertex)
@@ -789,7 +1068,7 @@ class DebugViewModel(app: Application) : AndroidViewModel(app) {
 
     private fun afterAiMoveLocked(f: EngineFacade?) {
         if (f == null || _game.value.result != null) return
-        if (goGame.sideToMove.code == _game.value.humanColor) {
+        if (isHumanTurn(goGame.sideToMove.code)) {
             startAnalysisLocked(f)
         } else {
             launchAiLocked(f)
@@ -810,7 +1089,7 @@ class DebugViewModel(app: Application) : AndroidViewModel(app) {
         }
         publishLocked(status = "已同步棋局（第 ${goGame.moveCount} 手）", result = _game.value.result)
         if (_game.value.result == null) {
-            if (goGame.sideToMove.code != _game.value.humanColor) {
+            if (!isHumanTurn(goGame.sideToMove.code)) {
                 launchAiLocked(f)
             } else {
                 startAnalysisLocked(f)
@@ -1185,7 +1464,13 @@ class DebugViewModel(app: Application) : AndroidViewModel(app) {
 
     /** 引擎状态不明（重启/导入/清空）时重建棋盘：clear_board + 按路径 play。 */
     private suspend fun fullSyncLocked(f: EngineFacade, targetId: Int): Boolean {
-        for (cmd in listOf("boardsize 19", "clear_board", "komi 7.5", "kata-set-rules Chinese")) {
+        val st = _settings.value
+        for (cmd in listOf(
+            "boardsize 19",
+            "clear_board",
+            "komi ${formatKomi(st.komi)}",
+            "kata-set-rules ${st.rules}",
+        )) {
             if (f.request(cmd) !is GtpOutcome.Reply) {
                 _analysis.update { it.copy(status = "引擎无响应（详见调试页）") }
                 return false
@@ -1234,7 +1519,8 @@ class DebugViewModel(app: Application) : AndroidViewModel(app) {
             return
         }
         if (f.state !is EngineState.Ready) return
-        if (f.startAnalyze(side.gtp, intervalMs = 100, maxMoves = ANALYSIS_MAX_MOVES)) {
+        val interval = _settings.value.analyzeIntervalMs
+        if (f.startAnalyze(side.gtp, intervalMs = interval, maxMoves = ANALYSIS_MAX_MOVES)) {
             _analysis.update {
                 it.copy(status = "分析中：第 ${a.moveNumber} 手 · 轮${if (side == Stone.BLACK) "黑" else "白"}")
             }
@@ -1335,6 +1621,11 @@ class DebugViewModel(app: Application) : AndroidViewModel(app) {
                 }
                 synchronized(treeLock) { tree = parsed }
                 syncedNodeId = -1
+                runCatching {
+                    val stamp = SimpleDateFormat("yyyyMMdd-HHmmss", Locale.US).format(Date())
+                    File(sgfsDir(), "import-$stamp.sgf").writeText(text)
+                    refreshSgfs()
+                }
                 val f = facade
                 if (analysisActive && f != null && engineAlive(f.state)) {
                     stopActiveLocked(f)
@@ -1376,7 +1667,13 @@ class DebugViewModel(app: Application) : AndroidViewModel(app) {
             gameMutex.withLock {
                 val t = GameTree()
                 for (m in goGame.moves) t.playAt(m.vertex, m.color)
-                val text = t.toSgf(includeAnalysis = false, komi = 7.5, app = "GoNPU:${BuildConfig.VERSION_NAME}")
+                val text = t.toSgf(
+                    includeAnalysis = false,
+                    komi = gameKomi,
+                    app = "GoNPU:${BuildConfig.VERSION_NAME}",
+                    date = SimpleDateFormat("yyyy-MM-dd", Locale.US).format(Date()),
+                    rules = gameRules,
+                )
                 try {
                     a.contentResolver.openOutputStream(uri, "wt")?.use { it.write(text.toByteArray(Charsets.UTF_8)) }
                         ?: throw IllegalStateException("无法打开输出")
@@ -1386,6 +1683,100 @@ class DebugViewModel(app: Application) : AndroidViewModel(app) {
                 }
             }
         }
+    }
+
+    // ------------------------------------------------------------ 棋谱库（本地 SGF）
+
+    private fun sgfsDir(): File = File(getApplication<Application>().filesDir, "sgfs").apply { mkdirs() }
+
+    private fun sgfTextFromGame(result: String?): String {
+        val t = GameTree()
+        for (m in goGame.moves) t.playAt(m.vertex, m.color)
+        return t.toSgf(
+            includeAnalysis = false,
+            komi = gameKomi,
+            app = "GoNPU:${BuildConfig.VERSION_NAME}",
+            result = result,
+            date = SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.US).format(Date()),
+            rules = gameRules,
+        )
+    }
+
+    private fun saveGameToLibraryLocked(resultRe: String?) {
+        if (goGame.moveCount <= 0) return
+        try {
+            val dir = sgfsDir()
+            val stamp = SimpleDateFormat("yyyyMMdd-HHmmss", Locale.US).format(Date())
+            File(dir, "game-$stamp.sgf").writeText(sgfTextFromGame(resultRe))
+            File(dir, "_draft.sgf").delete()
+            lastDraftMoves = -1
+            refreshSgfs()
+        } catch (_: Exception) {
+        }
+    }
+
+    /** 每次落子后在后台写草稿（异常退出后可在「棋谱」页找到未完成对局）。 */
+    private fun saveDraftIfNeededLocked() {
+        if (!gameStarted || goGame.moveCount <= 0 || _game.value.result != null) return
+        if (lastDraftMoves == goGame.moveCount) return
+        lastDraftMoves = goGame.moveCount
+        try {
+            File(sgfsDir(), "_draft.sgf").writeText(sgfTextFromGame(null))
+            refreshSgfs()
+        } catch (_: Exception) {
+        }
+    }
+
+    fun refreshSgfs() {
+        val dir = sgfsDir()
+        val files = dir.listFiles { f -> f.isFile && f.name.endsWith(".sgf") } ?: emptyArray()
+        val out = files.map { f ->
+            val text = runCatching { f.readText() }.getOrDefault("")
+            val moves = Regex(";[BW]\\[").findAll(text).count()
+            fun prop(k: String): String = Regex("$k\\[((?:\\\\.|[^\\]])*)\\]")
+                .find(text)?.groupValues?.get(1)?.replace("\\]", "]") ?: ""
+            val date = prop("DT").ifBlank {
+                SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.US).format(Date(f.lastModified()))
+            }
+            val result = prop("RE")
+            val isDraft = f.name == "_draft.sgf"
+            val label = when {
+                isDraft -> "未完成对局（草稿）"
+                f.name.startsWith("game-") -> "对局"
+                f.name.startsWith("import-") -> "导入棋谱"
+                else -> f.name.removeSuffix(".sgf")
+            }
+            SgfEntry(
+                file = f,
+                name = label,
+                moves = moves,
+                date = date,
+                result = result,
+                isDraft = isDraft,
+            )
+        }.sortedWith(compareByDescending<SgfEntry> { it.isDraft }.thenByDescending { it.file.lastModified() })
+        _sgfs.value = out
+    }
+
+    /** 从棋谱库打开 SGF 到分析页（在 [onDone] 回调里切换页签）。 */
+    fun openSgfFile(file: File, onDone: () -> Unit) {
+        viewModelScope.launch(Dispatchers.IO) {
+            val text = runCatching { file.readText() }.getOrNull()
+            if (text.isNullOrBlank()) return@launch
+            analysisMutex.withLock {
+                val parsed = runCatching { GameTree.fromSgf(text) }.getOrNull() ?: return@withLock
+                synchronized(treeLock) { tree = parsed }
+                syncedNodeId = -1
+                analysisSyncedOnce = false
+                publishTreeLocked(status = "已打开棋谱（${parsed.nodeCount() - 1} 手）")
+            }
+            withContext(Dispatchers.Main) { onDone() }
+        }
+    }
+
+    fun deleteSgfFile(file: File) {
+        runCatching { file.delete() }
+        refreshSgfs()
     }
 
     // ------------------------------------------------------------ 模型管理 / HumanSL
@@ -1761,14 +2152,16 @@ class DebugViewModel(app: Application) : AndroidViewModel(app) {
 
     private fun ensureFacade(): EngineFacade {
         val fast = _ui.value.fastTimeouts
+        val st = _settings.value
+        val key = "$fast|${st.threads}|${st.nnCachePow}|${st.pondering}|${st.pvLength}|${st.firstLoadTimeoutSec}"
         val existing = facade
-        if (existing != null && facadeFast == fast) return existing
+        if (existing != null && facadeKey == key) return existing
         existing?.shutdown()
 
         val timeouts = if (fast) {
             Timeouts(initialLoadMs = 15_000L, commandMs = 3_000L, quitMs = 800L, stallMs = 2_000L)
         } else {
-            Timeouts()
+            Timeouts(initialLoadMs = st.firstLoadTimeoutSec * 1000L)
         }
         val f = EngineFacade(RealEndpointFactory(), timeouts)
         f.onState = { st ->
@@ -1857,7 +2250,7 @@ class DebugViewModel(app: Application) : AndroidViewModel(app) {
             refreshLogs()
         }
         facade = f
-        facadeFast = fast
+        facadeKey = key
         return f
     }
 
@@ -2047,9 +2440,16 @@ class DebugViewModel(app: Application) : AndroidViewModel(app) {
 
         val baseName = model.name.removeSuffix(".bin.gz")
         val tunedText = readTunedCfg(baseName)
+        val st = _settings.value
         ConfigWriter.write(
             EngineSettings(
                 logDir = logDir.absolutePath,
+                threads = st.threads,
+                pondering = st.pondering,
+                nnCacheSizePowerOfTwo = st.nnCachePow,
+                rules = st.rules,
+                komi = st.komi,
+                analysisPVLen = st.pvLength,
                 forceMaxNNSize = ui.forceMaxNn,
                 humanProfile = ui.humanProfile.trim().ifEmpty { null },
             ),
@@ -2340,7 +2740,18 @@ class DebugViewModel(app: Application) : AndroidViewModel(app) {
     private fun refreshLogs() {
         val f = facade ?: return
         val fmt = SimpleDateFormat("HH:mm:ss.SSS", Locale.US)
-        val lines = f.logs.takeLast(80).map { e ->
+        val minRank = when (_settings.value.logLevel) {
+            "ALL" -> 0
+            "INFO" -> 1
+            "WARN" -> 2
+            else -> 3
+        }
+        fun rank(l: LogLevel): Int = when (l) {
+            LogLevel.INFO -> 1
+            LogLevel.WARN -> 2
+            LogLevel.ERROR -> 3
+        }
+        val lines = f.logs.filter { rank(it.level) >= minRank }.takeLast(200).map { e ->
             "${fmt.format(Date(e.atMs))} ${e.source}/${e.level} ${e.text}"
         }
         _ui.update { it.copy(engineLogs = lines, pid = f.pid) }

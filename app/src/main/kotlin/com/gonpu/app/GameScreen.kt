@@ -21,7 +21,9 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.DropdownMenu
@@ -70,6 +72,7 @@ import kotlin.math.roundToInt
 fun GameScreen(vm: DebugViewModel, onOpenAnalysis: () -> Unit) {
     val ui by vm.ui.collectAsState()
     val g by vm.game.collectAsState()
+    val settings by vm.settings.collectAsState()
     val scroll = rememberScrollState()
     var menuOpen by remember { mutableStateOf(false) }
 
@@ -124,6 +127,7 @@ fun GameScreen(vm: DebugViewModel, onOpenAnalysis: () -> Unit) {
             showOwnership = g.showOwnership,
             showCandidates = g.showCandidates,
             analyze = ui.analyze,
+            candidateLimit = settings.candidateCount,
             modifier = Modifier
                 .fillMaxWidth()
                 .aspectRatio(1f),
@@ -132,10 +136,21 @@ fun GameScreen(vm: DebugViewModel, onOpenAnalysis: () -> Unit) {
         Spacer(Modifier.height(6.dp))
 
         val sideText = if (g.toMove == 1) "黑方行棋" else "白方行棋"
-        val who = if (g.toMove == g.humanColor) "（你）" else "（AI）"
+        val who = when {
+            g.twoPlayer -> "（双人）"
+            g.toMove == g.humanColor -> "（你）"
+            else -> "（AI）"
+        }
         Text(
             "第 ${g.moveCount} 手 · $sideText$who · 提子 黑 ${g.capturedByBlack} / 白 ${g.capturedByWhite}",
             style = MaterialTheme.typography.bodySmall,
+        )
+        Text(
+            "贴目 ${settings.komi} · ${settings.rules} · " +
+                (if (settings.twoPlayer) "双人对弈" else if (settings.playerColor == 1) "你执黑" else "你执白") +
+                " · 让子 ${settings.handicap}（设置页可改，新局生效）",
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
         )
 
         g.result?.let { res ->
@@ -170,7 +185,8 @@ fun GameScreen(vm: DebugViewModel, onOpenAnalysis: () -> Unit) {
             ) { Text("悔棋", fontSize = 12.sp, maxLines = 1) }
             OutlinedButton(
                 onClick = vm::passMove,
-                enabled = !g.busy && engineAlive && !g.aiThinking && g.result == null && g.toMove == g.humanColor,
+                enabled = !g.busy && engineAlive && !g.aiThinking && g.result == null &&
+                    (g.twoPlayer || g.toMove == g.humanColor),
                 modifier = Modifier.weight(1f),
                 contentPadding = PaddingValues(horizontal = 2.dp, vertical = 4.dp),
             ) { Text("停一手", fontSize = 12.sp, maxLines = 1) }
@@ -192,7 +208,7 @@ fun GameScreen(vm: DebugViewModel, onOpenAnalysis: () -> Unit) {
             } else {
                 OutlinedButton(
                     onClick = vm::aiMoveNow,
-                    enabled = engineAlive && !g.busy && g.result == null && g.toMove != g.humanColor,
+                    enabled = engineAlive && !g.busy && g.result == null && !g.twoPlayer && g.toMove != g.humanColor,
                     modifier = Modifier.weight(1f),
                     contentPadding = PaddingValues(horizontal = 2.dp, vertical = 4.dp),
                 ) { Text("AI 走一手", fontSize = 12.sp, maxLines = 1) }
@@ -213,6 +229,13 @@ fun GameScreen(vm: DebugViewModel, onOpenAnalysis: () -> Unit) {
                         onClick = { vm.toggleCandidates(); menuOpen = false },
                     )
                     DropdownMenuItem(
+                        text = { Text("结束数子（估计）") },
+                        onClick = {
+                            menuOpen = false
+                            vm.requestEndEstimate()
+                        },
+                    )
+                    DropdownMenuItem(
                         text = { Text("导出对局 SGF") },
                         onClick = {
                             menuOpen = false
@@ -223,23 +246,61 @@ fun GameScreen(vm: DebugViewModel, onOpenAnalysis: () -> Unit) {
             }
         }
 
-        // ---- AI 思考时间 ----
-        Spacer(Modifier.height(4.dp))
-        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-            Text("AI 每步上限:", style = MaterialTheme.typography.bodySmall)
-            for (sec in listOf(5, 10, 20, 30)) {
-                val selected = g.aiSeconds == sec
-                OutlinedButton(
-                    onClick = { vm.setAiSeconds(sec) },
-                    modifier = Modifier.width(52.dp),
-                    contentPadding = PaddingValues(0.dp),
-                ) {
-                    Text(
-                        "${sec}s",
-                        fontSize = 11.sp,
-                        fontWeight = if (selected) FontWeight.Bold else FontWeight.Normal,
-                        color = if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface,
-                    )
+        // ---- AI 强度（时间档 / 访问数档） ----
+        if (!g.twoPlayer) {
+            Spacer(Modifier.height(4.dp))
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                Text("AI 强度:", style = MaterialTheme.typography.bodySmall)
+                for ((mode, label) in listOf("time" to "时间档", "visits" to "访问数档")) {
+                    OutlinedButton(
+                        onClick = { vm.setAiMode(mode) },
+                        modifier = Modifier.height(32.dp),
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
+                    ) {
+                        Text(
+                            label,
+                            fontSize = 11.sp,
+                            fontWeight = if (g.aiMode == mode) FontWeight.Bold else FontWeight.Normal,
+                            color = if (g.aiMode == mode) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface,
+                        )
+                    }
+                }
+            }
+            Spacer(Modifier.height(2.dp))
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                if (g.aiMode == "time") {
+                    for (sec in listOf(5, 10, 20, 30)) {
+                        val selected = g.aiSeconds == sec
+                        OutlinedButton(
+                            onClick = { vm.setAiSeconds(sec) },
+                            modifier = Modifier.weight(1f).height(32.dp),
+                            contentPadding = PaddingValues(0.dp),
+                        ) {
+                            Text(
+                                "${sec}s",
+                                fontSize = 11.sp,
+                                fontWeight = if (selected) FontWeight.Bold else FontWeight.Normal,
+                                color = if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface,
+                            )
+                        }
+                    }
+                } else {
+                    for (v in listOf(300, 1000, 3000, 10000)) {
+                        val selected = g.aiVisits == v
+                        val label = if (v >= 1000) "${v / 1000}k" else "$v"
+                        OutlinedButton(
+                            onClick = { vm.setAiVisits(v) },
+                            modifier = Modifier.weight(1f).height(32.dp),
+                            contentPadding = PaddingValues(0.dp),
+                        ) {
+                            Text(
+                                label,
+                                fontSize = 11.sp,
+                                fontWeight = if (selected) FontWeight.Bold else FontWeight.Normal,
+                                color = if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface,
+                            )
+                        }
+                    }
                 }
             }
         }
@@ -262,6 +323,24 @@ fun GameScreen(vm: DebugViewModel, onOpenAnalysis: () -> Unit) {
             LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
         }
         Spacer(Modifier.height(8.dp))
+    }
+    g.estimate?.let { est ->
+        AlertDialog(
+            onDismissRequest = { vm.dismissEstimate() },
+            title = { Text("终局估计", fontSize = 15.sp) },
+            text = {
+                Text(
+                    "估计结果：$est\n\n当前版本仅展示估计（不做精确数子）；确认结束会保存棋谱到棋谱库。",
+                    fontSize = 13.sp,
+                )
+            },
+            confirmButton = {
+                TextButton(onClick = vm::confirmEnd) { Text("确认结束") }
+            },
+            dismissButton = {
+                TextButton(onClick = vm::dismissEstimate) { Text("继续下") }
+            },
+        )
     }
 }
 
@@ -430,6 +509,7 @@ internal fun GameBoard(
     showCandidates: Boolean,
     analyze: AnalyzeSnapshot?,
     variation: List<VariationStone> = emptyList(),
+    candidateLimit: Int = 3,
     modifier: Modifier = Modifier,
     onTap: (Int, Int) -> Unit,
 ) {
@@ -529,10 +609,12 @@ internal fun GameBoard(
                 0xFF009688.toInt(),
                 0xFF3F51B5.toInt(),
                 0xFFEF6C00.toInt(),
+                0xFF8E24AA.toInt(),
+                0xFF00838F.toInt(),
             )
             val top = analyze?.moves.orEmpty()
                 .sortedBy { it.order ?: Int.MAX_VALUE }
-                .take(3)
+                .take(candidateLimit.coerceIn(1, 5))
             top.forEachIndexed { idx, mv ->
                 val p = Coord.fromGtp(mv.move) ?: return@forEachIndexed
                 val center = Offset(pad + p.first * cell, pad + p.second * cell)

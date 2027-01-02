@@ -121,4 +121,23 @@ class GoGameTest {
         assertEquals(Stone.BLACK, g.sideToMove)
         assertTrue(g.snapshot().cells.all { it == 0 })
     }
+
+    @Test
+    fun setupStonesPlacesHandicapAndWhiteMovesFirst() {
+        val g = GoGame()
+        g.setupStones(listOf(3 to 3, 15 to 15), Stone.BLACK)
+        val snap = g.snapshot()
+        assertEquals(Stone.BLACK.code, snap.cells[3 * 19 + 3])
+        assertEquals(Stone.BLACK.code, snap.cells[15 * 19 + 15])
+        assertEquals(Stone.WHITE, snap.toMove)
+        assertEquals(0, snap.moveCount) // 摆子不计入手数
+        // 白先落子，黑不能直接连走
+        val r = g.play(9, 9)
+        assertTrue(r is PlayResult.Ok)
+        assertEquals(Stone.BLACK, g.sideToMove)
+        // 悔棋只撤着法，撤不掉初始摆子
+        g.undo()
+        assertEquals(Stone.WHITE, g.sideToMove)
+        assertEquals(Stone.BLACK.code, g.snapshot().cells[3 * 19 + 3])
+    }
 }

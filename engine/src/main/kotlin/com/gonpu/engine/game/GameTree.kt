@@ -469,9 +469,16 @@ class GameTree {
         return NodeAnalysis(winrateStm = winrateStm, scoreLeadStm = scoreLeadStm, visits = visits)
     }
 
-    fun toSgf(includeAnalysis: Boolean, komi: Double = 7.5, app: String = "GoNPU"): String {
+    fun toSgf(
+        includeAnalysis: Boolean,
+        komi: Double = 7.5,
+        app: String = "GoNPU",
+        result: String? = null,
+        date: String? = null,
+        rules: String = "Chinese",
+    ): String {
         val sb = StringBuilder(1024)
-        writeTree(sb, 0, includeAnalysis, komi, app, isRoot = true)
+        writeTree(sb, 0, includeAnalysis, komi, app, isRoot = true, result = result, date = date, rules = rules)
         return sb.toString()
     }
 
@@ -482,11 +489,14 @@ class GameTree {
         komi: Double,
         app: String,
         isRoot: Boolean = false,
+        result: String? = null,
+        date: String? = null,
+        rules: String = "Chinese",
     ) {
         sb.append('(')
         var cur = startId
         while (true) {
-            writeNode(sb, cur, includeAnalysis, komi, app, isRoot && cur == 0)
+            writeNode(sb, cur, includeAnalysis, komi, app, isRoot && cur == 0, result, date, rules)
             val kids = get(cur).children
             if (kids.isEmpty()) break
             if (kids.size == 1) {
@@ -494,7 +504,7 @@ class GameTree {
                 continue
             }
             // 多个分支：每个子节点各自一棵子树
-            for (k in kids) writeTree(sb, k, includeAnalysis, komi, app)
+            for (k in kids) writeTree(sb, k, includeAnalysis, komi, app, result = result, date = date, rules = rules)
             break
         }
         sb.append(')')
@@ -507,12 +517,17 @@ class GameTree {
         komi: Double,
         app: String,
         isRoot: Boolean,
+        result: String?,
+        date: String?,
+        rules: String,
     ) {
         val n = get(id)
         sb.append(';')
         if (isRoot) {
             sb.append("GM[1]FF[4]CA[UTF-8]AP[").append(escapeSgf(app)).append("]SZ[19]KM[")
-                .append(formatKomi(komi)).append("]RU[Chinese]")
+                .append(formatKomi(komi)).append("]RU[").append(escapeSgf(rules)).append(']')
+            if (!result.isNullOrBlank()) sb.append("RE[").append(escapeSgf(result)).append(']')
+            if (!date.isNullOrBlank()) sb.append("DT[").append(escapeSgf(date)).append(']')
         }
         if (n.color != Stone.EMPTY) {
             sb.append(if (n.color == Stone.BLACK) "B[" else "W[")

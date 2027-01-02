@@ -204,6 +204,23 @@ class GoGame(val size: Int = 19) {
         return play(p.first, p.second)
     }
 
+    /**
+     * 摆初始棋子（让子/摆子用）：只写棋盘、不记历史；随后由 [sideToMove] 指定的行棋方落子。
+     * 会重置劫历史与悔棋栈（这些棋子不可被 undo 撤掉）。
+     */
+    fun setupStones(points: List<Pair<Int, Int>>, stone: Stone = Stone.BLACK, nextToMove: Stone = stone.opponent) {
+        for ((x, y) in points) {
+            if (x in 0 until size && y in 0 until size) board[y * size + x] = stone.code
+        }
+        toMove = nextToMove
+        lastX = -1
+        lastY = -1
+        undoStack.clear()
+        history.clear()
+        positions.clear()
+        positions.add(positionKey())
+    }
+
     /** 测试用：直接摆子（不记历史、不切回合、重置劫历史）。 */
     internal fun setStoneForTest(x: Int, y: Int, stone: Stone) {
         board[y * size + x] = stone.code

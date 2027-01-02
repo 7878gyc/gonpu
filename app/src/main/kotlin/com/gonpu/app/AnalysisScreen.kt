@@ -162,6 +162,7 @@ fun AnalysisScreen(vm: DebugViewModel, onOpenGame: () -> Unit) {
                 showCandidates = a.showCandidates && !previewing,
                 analyze = ui.analyze,
                 variation = a.variationMoves,
+                candidateLimit = a.candidateCount,
                 modifier = Modifier.size(side),
                 onTap = vm::onAnalysisTap,
             )
@@ -784,7 +785,8 @@ private fun WinrateTab(a: AnalysisUiState, analyze: AnalyzeSnapshot?, vm: DebugV
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun VariationTab(analyze: AnalyzeSnapshot?, a: AnalysisUiState, vm: DebugViewModel) {
-    val cands = analyze?.moves.orEmpty().sortedBy { it.order ?: Int.MAX_VALUE }.take(15)
+    val cands = analyze?.moves.orEmpty().sortedBy { it.order ?: Int.MAX_VALUE }
+        .take(a.candidateCount.coerceIn(3, 15))
     if (cands.isEmpty()) {
         Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
             Text("分析后显示候选选点", fontSize = 12.sp, color = TextMuted)
