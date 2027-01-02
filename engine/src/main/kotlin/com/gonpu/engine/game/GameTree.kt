@@ -4,6 +4,19 @@ import com.gonpu.engine.analyze.MoveInfo
 import com.gonpu.engine.coord.Coord
 import kotlin.math.roundToInt
 
+/** 落子树列表行（给「落子树」面板展示用）。 */
+data class TreeRow(
+    val id: Int,
+    val depth: Int,
+    val color: Stone,
+    val vertex: String,
+    /** 该节点黑方胜率（0..1）；无分析为 null。 */
+    val blackWinrate: Float?,
+    val isOnCurrentPath: Boolean,
+    val isCurrent: Boolean,
+    val hasBranch: Boolean,
+)
+
 /** 某节点上记录的一次分析快照（行棋方视角；导出 SGF 的 LZ/WV/DM 用）。 */
 data class NodeAnalysis(
     val winrateStm: Float? = null,
@@ -87,6 +100,39 @@ class GameTree {
             if (n.vertex.equals("pass", true)) g.pass() else g.playVertex(n.vertex)
         }
         return g.snapshot()
+    }
+
+    /**
+     * 深度优先展开整棵树（先走第一个子节点=主线，再走兄弟分支），用于「落子树」列表。
+     * 最多返回 [maxRows] 行。
+     */
+    fun treeRows(maxRows: Int = 200): List<TreeRow> {
+        val path = pathIds().toHashSet()
+        val out = ArrayList<TreeRow>()
+        fun blackWinrate(n: GameNode): Float? {
+            val w = n.analysis?.winrateStm ?: return null
+            val side = if (n.color == Stone.EMPTY) Stone.BLACK else n.color.opponent
+            return if (side == Stone.WHITE) 1f - w else w
+        }
+        fun dfs(id: Int, depth: Int) {
+            if (out.size >= maxRows) return
+            val n = get(id)
+            out.add(
+                TreeRow(
+                    id = n.id,
+                    depth = depth,
+                    color = n.color,
+                    vertex = n.vertex,
+                    blackWinrate = blackWinrate(n),
+                    isOnCurrentPath = n.id in path,
+                    isCurrent = n.id == currentId,
+                    hasBranch = n.children.size > 1,
+                ),
+            )
+            for (c in n.children) dfs(c, depth + 1)
+        }
+        for (c in root.children) dfs(c, 1)
+        return out
     }
 
     // ------------------------------------------------------------ 编辑

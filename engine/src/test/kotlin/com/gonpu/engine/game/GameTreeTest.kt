@@ -135,6 +135,25 @@ class GameTreeTest {
     }
 
     @Test
+    fun treeRowsListsBranchesWithWinrateAndCurrentFlags() {
+        val t = GameTree()
+        t.playAt("Q16")
+        t.get(t.currentId).analysis = NodeAnalysis(winrateStm = 0.6f, visits = 100) // 白方视角（白走=Q16后轮白）
+        t.playAt("D4")
+        t.undo()
+        t.playAt("Q4")
+        val rows = t.treeRows()
+        assertEquals(3, rows.size)
+        assertEquals(1, rows[0].depth)
+        assertEquals("Q16", rows[0].vertex)
+        assertEquals(0.4f, rows[0].blackWinrate!!, 0.001f) // 白方 60% → 黑 40%
+        // 当前在 Q4（Q16 的第二个子节点），应标 isCurrent
+        assertTrue(rows[2].isCurrent)
+        assertTrue(rows[1].isOnCurrentPath.not())
+        assertTrue(rows[0].hasBranch)
+    }
+
+    @Test
     fun deleteCurrentRemovesSubtree() {
         val t = GameTree()
         t.playAt("D4")

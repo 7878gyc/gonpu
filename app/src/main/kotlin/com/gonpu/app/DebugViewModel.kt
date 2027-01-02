@@ -27,6 +27,7 @@ import com.gonpu.engine.game.GoGame
 import com.gonpu.engine.game.NodeAnalysis
 import com.gonpu.engine.game.PlayResult
 import com.gonpu.engine.game.Stone
+import com.gonpu.engine.game.TreeRow
 import com.gonpu.engine.analyze.RootInfo
 import com.gonpu.engine.gtp.GtpOutcome
 import com.gonpu.engine.gtp.StreamEnd
@@ -116,6 +117,8 @@ data class AnalysisUiState(
     val curve: List<Float> = emptyList(),
     val curveCurrent: Int = 0,
     val hasAnalysis: Boolean = false,
+    val autoAnalyze: Boolean = false,
+    val treeRows: List<TreeRow> = emptyList(),
     val busy: Boolean = false,
     val status: String = "",
 )
@@ -180,6 +183,7 @@ class DebugViewModel(app: Application) : AndroidViewModel(app) {
     @Volatile
     private var analysisSyncedOnce = false
     private var analysisSyncJob: Job? = null
+    private var autoAnalyzeJob: Job? = null
     private var lastRecordMs = 0L
 
     // ---- 模型管理 ----
@@ -345,6 +349,8 @@ class DebugViewModel(app: Application) : AndroidViewModel(app) {
     fun onGameTabEnter() {
         analysisActive = false
         analysisSyncJob?.cancel()
+        autoAnalyzeJob?.cancel()
+        _analysis.update { it.copy(autoAnalyze = false) }
         if (!gameStarted) {
             if (_ui.value.state is EngineState.Ready) newMatch()
             return
@@ -787,6 +793,8 @@ class DebugViewModel(app: Application) : AndroidViewModel(app) {
     fun onDebugTabEnter() {
         analysisActive = false
         analysisSyncJob?.cancel()
+        autoAnalyzeJob?.cancel()
+        _analysis.update { it.copy(autoAnalyze = false) }
         viewModelScope.launch(Dispatchers.IO) {
             gameMutex.withLock {
                 val f = facade ?: return@withLock
@@ -807,7 +815,16 @@ class DebugViewModel(app: Application) : AndroidViewModel(app) {
     /** 点击棋盘落子（play 指令；默认黑白交替，可切手动颜色）。 */
     fun onAnalysisTap(x: Int, y: Int) {
         if (x !in 0 until 19 || y !in 0 until 19) return
-        val vertex = Coord.toGtp(x, y)
+        startAnalysisPlay(Coord.toGtp(x, y), forceColor = null)
+    }
+
+    /** 在「变化图」里点选候选点：按当前行棋方颜色落这一手，形成变化。 */
+    fun analysisPlayCandidate(vertex: String) {
+        if (Coord.fromGtp(vertex) == null && !vertex.equals("pass", true)) return
+        startAnalysisPlay(vertex, forceColor = Stone.of(_analysis.value.toMove))
+    }
+
+    private fun startAnalysisPlay(vertex: String, forceColor: Stone?) {
         analysisSyncJob?.cancel()
         analysisSyncJob = viewModelScope.launch(Dispatchers.IO) {
             analysisMutex.withLock {
@@ -822,7 +839,7 @@ class DebugViewModel(app: Application) : AndroidViewModel(app) {
                 if (syncedNodeId != currentTreeId()) {
                     if (!replayToNodeLocked(f, currentTreeId())) return@withLock
                 }
-                val color = synchronized(treeLock) {
+                val color = forceColor ?: synchronized(treeLock) {
                     val st = _analysis.value
                     if (st.autoAlternate) tree.colorToMove() else if (st.brush == 2) Stone.WHITE else Stone.BLACK
                 }
@@ -870,6 +887,42 @@ class DebugViewModel(app: Application) : AndroidViewModel(app) {
     fun analysisLast() = analysisNavigate { tree.last() }
     fun analysisBranchPrev() = analysisNavigate { tree.branchPrev() }
     fun analysisBranchNext() = analysisNavigate { tree.branchNext() }
+
+    /** 跳到任意节点（落子树列表点击）。 */
+    fun analysisGotoNode(nodeId: Int) = analysisNavigate { tree.goto(nodeId) }
+
+    fun analysisBack5() = analysisNavigate {
+        var i = 0
+        while (i < 5 && tree.undo()) i++
+    }
+
+    fun analysisForward5() = analysisNavigate {
+        var i = 0
+        while (i < 5 && tree.next()) i++
+    }
+
+    /** 自动分析：当前节点已有分析结果时，每 1.5s 沿主线前进一步（参考 zhizi-web）。 */
+    fun toggleAutoAnalyze() {
+        val on = !_analysis.value.autoAnalyze
+        _analysis.update { it.copy(autoAnalyze = on) }
+        autoAnalyzeJob?.cancel()
+        if (!on) return
+        autoAnalyzeJob = viewModelScope.launch(Dispatchers.IO) {
+            while (true) {
+                delay(1500)
+                if (!_analysis.value.autoAnalyze) break
+                val canAdvance = synchronized(treeLock) {
+                    val cur = tree.currentNode()
+                    cur.analysis != null && cur.children.isNotEmpty()
+                }
+                if (canAdvance) {
+                    analysisNavigate { tree.next() }
+                    // 等新节点分析初始化
+                    delay(400)
+                }
+            }
+        }
+    }
 
     /** 点击胜率曲线：跳到对应手数（沿当前路径）。 */
     fun analysisJumpToPly(ply: Int) = analysisNavigate { tree.jumpToDepth(ply) }
@@ -1031,6 +1084,7 @@ class DebugViewModel(app: Application) : AndroidViewModel(app) {
                     curve = curve,
                     curveCurrent = (path.size - 1).coerceAtLeast(0),
                     hasAnalysis = hasAnalysis,
+                    treeRows = tree.treeRows(),
                     status = status ?: it.status,
                 )
             }
