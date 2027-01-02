@@ -22,9 +22,12 @@ import com.gonpu.engine.env.ElfKind
 import com.gonpu.engine.env.EnvProbe
 import com.gonpu.engine.env.SocMapper
 import com.gonpu.engine.failure.FailureClassifier
+import com.gonpu.engine.game.GameTree
 import com.gonpu.engine.game.GoGame
+import com.gonpu.engine.game.NodeAnalysis
 import com.gonpu.engine.game.PlayResult
 import com.gonpu.engine.game.Stone
+import com.gonpu.engine.analyze.RootInfo
 import com.gonpu.engine.gtp.GtpOutcome
 import com.gonpu.engine.gtp.StreamEnd
 import com.gonpu.engine.model.ModelValidator
@@ -70,6 +73,7 @@ data class DebugUiState(
     val runtimeStatus: String = "",
     val runtimeBusy: Boolean = false,
     val failureHint: String = "",
+    val requiresHumanProfile: Boolean = false,
     val diagnostics: String? = null,
 )
 
@@ -83,25 +87,50 @@ data class GameUiState(
     val capturedByWhite: Int = 0,
     val moveCount: Int = 0,
     val humanColor: Int = 1,
-    val aiSeconds: Int = 5,
+    val aiSeconds: Int = 10,
     val aiThinking: Boolean = false,
     val analyzeOn: Boolean = true,
-    val showOwnership: Boolean = true,
-    val showCandidates: Boolean = true,
+    val showOwnership: Boolean = false,
+    val showCandidates: Boolean = false,
     val busy: Boolean = false,
     val status: String = "",
     val result: String? = null,
 )
 
-/** 分析主页状态：自由摆子 + 指定行棋方。 */
+/** 分析主页状态：棋谱树 + 导航 + 曲线（默认只开候选）。 */
 data class AnalysisUiState(
     val cells: List<Int> = List(361) { 0 },
+    val lastX: Int = -1,
+    val lastY: Int = -1,
+    val toMove: Int = 1,
+    val moveNumber: Int = 0,
+    val autoAlternate: Boolean = true,
     val brush: Int = 1,
-    val sideToMove: Int = 1,
     val analyzeOn: Boolean = true,
-    val showOwnership: Boolean = true,
+    val showOwnership: Boolean = false,
     val showCandidates: Boolean = true,
+    val canPrev: Boolean = false,
+    val canNext: Boolean = false,
+    val branchIndex: Int = 1,
+    val branchCount: Int = 1,
+    val curve: List<Float> = emptyList(),
+    val curveCurrent: Int = 0,
+    val hasAnalysis: Boolean = false,
+    val busy: Boolean = false,
     val status: String = "",
+)
+
+/** 模型管理页条目。 */
+data class ModelEntry(
+    val baseName: String,
+    val stubPath: String,
+    val summary: String,
+    val runnable: Boolean,
+    val isCurrent: Boolean,
+    val requiresHumanProfile: Boolean,
+    val requiresForceMaxNNSize: Boolean,
+    val backend: String,
+    val totalBytes: Long,
 )
 
 /**
@@ -143,13 +172,19 @@ class DebugViewModel(app: Application) : AndroidViewModel(app) {
     val analysis: StateFlow<AnalysisUiState> = _analysis
 
     private val analysisMutex = Mutex()
-    private var analysisCells = IntArray(361)
-    private val analysisUndoStack = ArrayDeque<IntArray>()
-    @Volatile
-    private var analysisDirty = true
+    private val treeLock = Any()
+    private var tree = GameTree()
+    private var syncedNodeId = -1
     @Volatile
     private var analysisActive = false
+    @Volatile
+    private var analysisSyncedOnce = false
     private var analysisSyncJob: Job? = null
+    private var lastRecordMs = 0L
+
+    // ---- 模型管理 ----
+    private val _models = MutableStateFlow<List<ModelEntry>>(emptyList())
+    val models: StateFlow<List<ModelEntry>> = _models
 
     private val htpVersion: Int?
 
@@ -168,6 +203,7 @@ class DebugViewModel(app: Application) : AndroidViewModel(app) {
         readLastCrash()
         refreshModelSummary()
         refreshRuntimeStatus()
+        refreshModels()
         startTicker()
     }
 
@@ -195,6 +231,10 @@ class DebugViewModel(app: Application) : AndroidViewModel(app) {
         val model = File(_ui.value.modelPath.trim())
         if (!model.isFile) {
             showError("模型文件不存在：${model.absolutePath}")
+            return
+        }
+        if (_ui.value.requiresHumanProfile && _ui.value.humanProfile.isBlank()) {
+            showError("该模型是 HumanSL 人味模型：请先在「模型」页选择人味段位（humanSLProfile）再启动")
             return
         }
         warmStartAtMs = SystemClock.elapsedRealtime()
@@ -388,7 +428,8 @@ class DebugViewModel(app: Application) : AndroidViewModel(app) {
                 val out = f.request("play ${mv.color.gtp} $vertex")
                 if (out !is GtpOutcome.Reply) {
                     goGame.undo()
-                    publishLocked(status = "引擎拒绝落子：${formatOutcome(out)}")
+                    appendGtp("引擎拒绝落子: ${formatOutcome(out)}")
+                    publishLocked(status = "引擎未接受这手，详见调试页日志")
                     startAnalysisLocked(f)
                     return@withLock
                 }
@@ -422,7 +463,8 @@ class DebugViewModel(app: Application) : AndroidViewModel(app) {
                 val color = goGame.sideToMove
                 val out = f.request("play ${color.gtp} pass")
                 if (out !is GtpOutcome.Reply) {
-                    publishLocked(status = "引擎拒绝停一手：${formatOutcome(out)}")
+                    appendGtp("引擎拒绝停一手: ${formatOutcome(out)}")
+                    publishLocked(status = "引擎未接受停一手操作")
                     return@withLock
                 }
                 goGame.pass()
@@ -650,7 +692,10 @@ class DebugViewModel(app: Application) : AndroidViewModel(app) {
                         else -> publishLocked(status = "搜索返回: $line")
                     }
                 }
-                is StreamEnd.Failed -> publishLocked(status = "搜索被拒: ${end.message}")
+                is StreamEnd.Failed -> {
+                    appendGtp("搜索被拒: ${end.message}")
+                    publishLocked(status = "AI 搜索被引擎拒绝，详见调试页日志")
+                }
                 is StreamEnd.Broken -> publishLocked(status = "搜索中断（引擎异常，等待自动恢复）")
             }
         }
@@ -708,17 +753,34 @@ class DebugViewModel(app: Application) : AndroidViewModel(app) {
         gameMutex.withLock {
             val f = facade ?: return@withLock
             if (f.state !is EngineState.Ready || !gameStarted) return@withLock
+            if (analysisActive) return@withLock // 在分析页签时不要抢占棋盘，切回对弈页会重新同步
             resyncToEngineLocked(f)
         }
     }
 
-    // ------------------------------------------------------------ 分析主页（自由摆子）
+    // ------------------------------------------------------------ 分析主页（棋谱树 + play + 曲线）
 
-    /** 进入「分析」页签：总是重新同步（从对弈切回来时引擎棋盘已被对弈占用）。 */
+    /** 进入「分析」页签：重新把引擎同步到当前节点并开始分析。 */
     fun onAnalysisTabEnter() {
         analysisActive = true
-        analysisDirty = true
-        triggerAnalysisSync()
+        analysisSyncJob?.cancel()
+        analysisSyncJob = viewModelScope.launch(Dispatchers.IO) {
+            analysisMutex.withLock {
+                if (!analysisActive) return@withLock
+                val f = facade ?: return@withLock
+                if (!engineAlive(f.state)) {
+                    _analysis.update { it.copy(status = "引擎未就绪：请先点「启动引擎」") }
+                    return@withLock
+                }
+                stopActiveLocked(f)
+                publishTreeLocked()
+                val id = currentTreeId()
+                if (replayToNodeLocked(f, id)) {
+                    analysisSyncedOnce = true
+                    startAnalyzeAtCurrentLocked(f)
+                }
+            }
+        }
     }
 
     /** 进入「调试」页签：暂停分析/对弈流，避免与手工 GTP 命令抢事务。 */
@@ -735,16 +797,19 @@ class DebugViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    /** 停留在「分析」页签期间引擎变成 Ready：有未同步的改动才同步。 */
+    /** 停留在「分析」页签期间引擎变成 Ready：仅在尚未同步过（首启/异常恢复）时重同步。 */
     fun onAnalysisEngineReady() {
-        if (analysisActive && analysisDirty) triggerAnalysisSync()
+        if (analysisActive && !analysisSyncedOnce) onAnalysisTabEnter()
     }
 
-    private fun triggerAnalysisSync() {
+    private fun currentTreeId(): Int = synchronized(treeLock) { tree.currentId }
+
+    /** 点击棋盘落子（play 指令；默认黑白交替，可切手动颜色）。 */
+    fun onAnalysisTap(x: Int, y: Int) {
+        if (x !in 0 until 19 || y !in 0 until 19) return
+        val vertex = Coord.toGtp(x, y)
         analysisSyncJob?.cancel()
         analysisSyncJob = viewModelScope.launch(Dispatchers.IO) {
-            delay(120) // 合并连续点按
-            if (!analysisActive) return@launch
             analysisMutex.withLock {
                 if (!analysisActive) return@withLock
                 val f = facade ?: return@withLock
@@ -752,120 +817,406 @@ class DebugViewModel(app: Application) : AndroidViewModel(app) {
                     _analysis.update { it.copy(status = "引擎未就绪：请先点「启动引擎」") }
                     return@withLock
                 }
-                syncAnalysisLocked(f)
+                stopActiveLocked(f)
+                // 引擎棋盘需先与当前节点一致
+                if (syncedNodeId != currentTreeId()) {
+                    if (!replayToNodeLocked(f, currentTreeId())) return@withLock
+                }
+                val color = synchronized(treeLock) {
+                    val st = _analysis.value
+                    if (st.autoAlternate) tree.colorToMove() else if (st.brush == 2) Stone.WHITE else Stone.BLACK
+                }
+                val out = f.request("play ${color.gtp} $vertex")
+                if (out !is GtpOutcome.Reply) {
+                    appendGtp("play ${color.gtp} $vertex 被拒: ${formatOutcome(out)}")
+                    _analysis.update { it.copy(status = "引擎未接受这手（可能不合法），详见调试页日志") }
+                    return@withLock
+                }
+                val newId = synchronized(treeLock) { tree.playAt(vertex, color) }
+                syncedNodeId = newId
+                publishTreeLocked(status = "${if (color == Stone.BLACK) "黑" else "白"} $vertex（第 ${synchronized(treeLock) { tree.depth() }} 手）")
+                recordCurrentNodePlaceholder()
+                startAnalyzeAtCurrentLocked(f)
             }
         }
     }
 
-    /** 点击分析棋盘：空点按当前刷子摆子，已有子则删除。 */
-    fun onAnalysisTap(x: Int, y: Int) {
-        if (x !in 0 until 19 || y !in 0 until 19) return
-        val idx = y * 19 + x
-        analysisUndoStack.addLast(analysisCells.copyOf())
-        while (analysisUndoStack.size > 80) analysisUndoStack.removeFirst()
-        val cur = analysisCells[idx]
-        val brush = _analysis.value.brush
-        analysisCells[idx] = if (cur != 0) 0 else brush
-        val vertex = Coord.toGtp(x, y)
-        publishAnalysis(
-            status = if (cur != 0) "已删除 $vertex" else "已摆${if (brush == 1) "黑" else "白"} $vertex",
-        )
-        analysisDirty = true
-        triggerAnalysisSync()
-    }
-
-    private fun publishAnalysis(status: String? = null) {
-        _analysis.update { it.copy(cells = analysisCells.toList(), status = status ?: it.status) }
-    }
-
-    fun analysisSetBrush(code: Int) {
-        _analysis.update { it.copy(brush = if (code == 2) 2 else 1) }
-    }
-
-    fun analysisSetSide(code: Int) {
-        val side = if (code == 2) 2 else 1
-        if (_analysis.value.sideToMove == side) return
-        _analysis.update { it.copy(sideToMove = side) }
-        analysisDirty = true
-        triggerAnalysisSync()
-    }
-
-    fun analysisUndo() {
-        val prev = analysisUndoStack.removeLastOrNull()
-        if (prev == null) {
-            _analysis.update { it.copy(status = "没有可撤销的步骤") }
+    private fun analysisNavigate(status: String? = null, op: () -> Unit) {
+        if (!analysisActive) {
+            _analysis.update { it.copy(status = "请等待引擎就绪") }
             return
         }
-        analysisCells = prev
-        publishAnalysis(status = "已撤销上一步")
-        analysisDirty = true
-        triggerAnalysisSync()
+        analysisSyncJob?.cancel()
+        analysisSyncJob = viewModelScope.launch(Dispatchers.IO) {
+            analysisMutex.withLock {
+                if (!analysisActive) return@withLock
+                val f = facade ?: return@withLock
+                if (!engineAlive(f.state)) {
+                    _analysis.update { it.copy(status = "引擎未就绪") }
+                    return@withLock
+                }
+                stopActiveLocked(f)
+                synchronized(treeLock) { op() }
+                publishTreeLocked(status)
+                val id = currentTreeId()
+                if (replayToNodeLocked(f, id)) startAnalyzeAtCurrentLocked(f)
+            }
+        }
+    }
+
+    fun analysisFirst() = analysisNavigate { tree.first() }
+    fun analysisPrev() = analysisNavigate { tree.undo() }
+    fun analysisNext() = analysisNavigate { tree.next() }
+    fun analysisLast() = analysisNavigate { tree.last() }
+    fun analysisBranchPrev() = analysisNavigate { tree.branchPrev() }
+    fun analysisBranchNext() = analysisNavigate { tree.branchNext() }
+
+    /** 点击胜率曲线：跳到对应手数（沿当前路径）。 */
+    fun analysisJumpToPly(ply: Int) = analysisNavigate { tree.jumpToDepth(ply) }
+
+    fun analysisDeleteBranch() = analysisNavigate(status = "已删除当前分支") {
+        tree.deleteCurrent()
     }
 
     fun analysisClear() {
-        if (_analysis.value.cells.all { it == 0 }) {
-            _analysis.update { it.copy(status = "棋盘已经是空的") }
-            return
+        analysisSyncJob?.cancel()
+        analysisSyncJob = viewModelScope.launch(Dispatchers.IO) {
+            analysisMutex.withLock {
+                if (!analysisActive) return@withLock
+                val f = facade ?: return@withLock
+                if (engineAlive(f.state)) stopActiveLocked(f)
+                synchronized(treeLock) { tree.reset() }
+                syncedNodeId = -1
+                publishTreeLocked(status = "已清空：新棋谱")
+                if (engineAlive(f.state)) {
+                    if (replayToNodeLocked(f, 0)) startAnalyzeAtCurrentLocked(f)
+                }
+            }
         }
-        analysisUndoStack.addLast(analysisCells.copyOf())
-        analysisCells = IntArray(361)
-        publishAnalysis(status = "已清空棋盘")
-        analysisDirty = true
-        triggerAnalysisSync()
     }
+
+    fun analysisToggleAlternate() = _analysis.update { it.copy(autoAlternate = !it.autoAlternate) }
+
+    fun analysisSetBrush(code: Int) = _analysis.update { it.copy(brush = if (code == 2) 2 else 1) }
 
     fun analysisToggleAnalyze() {
         _analysis.update { it.copy(analyzeOn = !it.analyzeOn) }
-        analysisDirty = true
-        triggerAnalysisSync()
+        val on = _analysis.value.analyzeOn
+        viewModelScope.launch(Dispatchers.IO) {
+            analysisMutex.withLock {
+                val f = facade ?: return@withLock
+                if (!engineAlive(f.state)) return@withLock
+                if (on) {
+                    if (syncedNodeId != currentTreeId()) {
+                        if (!replayToNodeLocked(f, currentTreeId())) return@withLock
+                    }
+                    startAnalyzeAtCurrentLocked(f)
+                } else if (f.state is EngineState.Analyzing) {
+                    f.cancelActive(800)
+                    _analysis.update { it.copy(status = "分析已关闭") }
+                }
+            }
+        }
     }
 
     fun analysisToggleOwnership() = _analysis.update { it.copy(showOwnership = !it.showOwnership) }
 
     fun analysisToggleCandidates() = _analysis.update { it.copy(showCandidates = !it.showCandidates) }
 
-    /** 把当前摆子局面下发给引擎（set_position / clear_board）并重新开始分析。 */
-    private suspend fun syncAnalysisLocked(f: EngineFacade) {
+    /** 通过 play 指令把引擎棋盘重放到指定节点（从空盘开始按路径逐手 play）。 */
+    private suspend fun replayToNodeLocked(f: EngineFacade, nodeId: Int): Boolean {
         stopActiveLocked(f)
-        val a = _analysis.value
         for (cmd in listOf("boardsize 19", "komi 7.5", "kata-set-rules Chinese")) {
             if (f.request(cmd) !is GtpOutcome.Reply) {
-                _analysis.update { it.copy(status = "引擎无响应（$cmd）") }
-                return
+                _analysis.update { it.copy(status = "引擎无响应（详见调试页）") }
+                return false
             }
         }
-        val pairs = buildString {
-            for (i in 0 until 361) {
-                val v = analysisCells[i]
-                if (v == 0) continue
-                if (isNotEmpty()) append(' ')
-                append(if (v == 1) "B " else "W ")
-                append(Coord.toGtp(i % 19, i / 19))
+        val moves = synchronized(treeLock) { tree.pathMoves(nodeId) }
+        for (m in moves) {
+            val out = f.request("play ${m.color.gtp} ${m.vertex}")
+            if (out !is GtpOutcome.Reply) {
+                appendGtp("回放 play ${m.color.gtp} ${m.vertex} 被拒: ${formatOutcome(out)}")
+                _analysis.update { it.copy(status = "回放棋谱失败（详见调试页日志）") }
+                return false
             }
         }
-        val setup = if (pairs.isEmpty()) "clear_board" else "set_position $pairs"
-        val out = f.request(setup)
-        if (out !is GtpOutcome.Reply) {
-            val msg = (out as? GtpOutcome.Failure)?.message ?: "引擎无响应"
-            _analysis.update { it.copy(status = "该局面被引擎拒绝（是否有无气棋子？）：$msg") }
-            return
+        syncedNodeId = nodeId
+        return true
+    }
+
+    private fun startAnalyzeAtCurrentLocked(f: EngineFacade) {
+        val a = _analysis.value
+        val side = Stone.of(a.toMove)
+        // 有记录过的分析就先展示（避免切换节点时空白）
+        val recorded = synchronized(treeLock) { tree.currentNode().analysis }
+        if (recorded != null) {
+            _ui.update {
+                it.copy(
+                    analyze = AnalyzeSnapshot(
+                        boardArea = 361,
+                        root = RootInfo(visits = recorded.visits, winrate = recorded.winrateStm, scoreLead = recorded.scoreLeadStm),
+                        moves = recorded.candidates,
+                        ownership = null,
+                    ),
+                )
+            }
+        } else {
+            _ui.update { it.copy(analyze = null) }
         }
-        _ui.update { it.copy(analyzeFrames = 0, analyze = null, lastAnalyzeEnd = "", lastTerminal = "") }
-        analysisDirty = false
         if (!a.analyzeOn) {
-            _analysis.update { it.copy(status = "分析已关闭（打开「分析」开关即重新计算）") }
+            _analysis.update { it.copy(status = "分析已关闭") }
             return
         }
-        val color = if (a.sideToMove == 1) 'B' else 'W'
-        if (f.startAnalyze(color, intervalMs = 100, maxMoves = 5)) {
-            appendGtp("→ $setup")
-            val stones = analysisCells.count { it != 0 }
+        if (f.state !is EngineState.Ready) return
+        if (f.startAnalyze(side.gtp, intervalMs = 100, maxMoves = 5)) {
+            val ply = _analysis.value.moveNumber
             _analysis.update {
-                it.copy(status = "分析中：轮${if (color == 'B') "黑" else "白"} · ${stones} 子局面")
+                it.copy(status = "分析中：第 $ply 手 · 轮${if (side == Stone.BLACK) "黑" else "白"}")
             }
         } else {
             _analysis.update { it.copy(status = "分析启动失败（引擎未就绪或已有任务在跑）") }
         }
+    }
+
+    /** 新落子后先清掉上一节点的分析展示（随后 startAnalyzeAtCurrentLocked 会在有记录时回填）。 */
+    private fun recordCurrentNodePlaceholder() {
+        _ui.update { it.copy(analyze = null, analyzeFrames = 0) }
+    }
+
+    /** 分析流回调（引擎线程）：节流把当前节点分析写入棋谱树并刷新胜率曲线。 */
+    private fun recordAnalysisSnapshot(s: AnalyzeSnapshot) {
+        if (!analysisActive) return
+        val root = s.root ?: return
+        val now = System.currentTimeMillis()
+        if (now - lastRecordMs < 250) return
+        lastRecordMs = now
+        val na = NodeAnalysis(
+            winrateStm = root.winrate,
+            scoreLeadStm = root.scoreLead,
+            visits = root.visits,
+            candidates = s.moves.sortedBy { it.order ?: Int.MAX_VALUE }.take(8),
+        )
+        synchronized(treeLock) {
+            tree.recordAnalysis(tree.currentId, na)
+            publishTreeLocked()
+        }
+    }
+
+    /** 把棋谱树当前状态（棋盘/导航/曲线）发布到 UI。 */
+    private fun publishTreeLocked(status: String? = null) {
+        synchronized(treeLock) {
+            val snap = tree.position()
+            val cur = tree.currentNode()
+            val path = tree.pathIds()
+            val curve = path.map { id ->
+                val n = tree.get(id)
+                val side = if (n.color == Stone.EMPTY) Stone.BLACK else n.color.opponent
+                val w = n.analysis?.winrateStm
+                if (w == null) -1f else if (side == Stone.WHITE) 1f - w else w
+            }
+            val (bi, bc) = tree.branchPos()
+            val hasAnalysis = cur.analysis != null
+            _analysis.update {
+                it.copy(
+                    cells = snap.cells,
+                    lastX = snap.lastX,
+                    lastY = snap.lastY,
+                    toMove = tree.colorToMove().code,
+                    moveNumber = tree.depth(),
+                    canPrev = cur.parent >= 0,
+                    canNext = cur.children.isNotEmpty(),
+                    branchIndex = bi,
+                    branchCount = bc,
+                    curve = curve,
+                    curveCurrent = (path.size - 1).coerceAtLeast(0),
+                    hasAnalysis = hasAnalysis,
+                    status = status ?: it.status,
+                )
+            }
+        }
+    }
+
+    // ---- SGF 导入导出 ----
+
+    fun importSgf(uri: Uri) {
+        val a = getApplication<Application>()
+        viewModelScope.launch(Dispatchers.IO) {
+            analysisMutex.withLock {
+                val text = try {
+                    a.contentResolver.openInputStream(uri)?.use { ins ->
+                        ins.reader(Charsets.UTF_8).readText()
+                    }
+                } catch (e: Exception) {
+                    null
+                }
+                if (text.isNullOrBlank()) {
+                    _analysis.update { it.copy(status = "读取 SGF 失败") }
+                    return@withLock
+                }
+                val parsed = try {
+                    GameTree.fromSgf(text)
+                } catch (e: Exception) {
+                    null
+                }
+                if (parsed == null) {
+                    _analysis.update { it.copy(status = "SGF 解析失败") }
+                    return@withLock
+                }
+                synchronized(treeLock) { tree = parsed }
+                syncedNodeId = -1
+                val f = facade
+                if (analysisActive && f != null && engineAlive(f.state)) {
+                    stopActiveLocked(f)
+                    publishTreeLocked()
+                    if (replayToNodeLocked(f, currentTreeId())) startAnalyzeAtCurrentLocked(f)
+                } else {
+                    publishTreeLocked()
+                }
+                _analysis.update { it.copy(status = "已导入 SGF（${parsed.nodeCount() - 1} 手）") }
+            }
+        }
+    }
+
+    fun exportSgf(uri: Uri, includeAnalysis: Boolean) {
+        val a = getApplication<Application>()
+        viewModelScope.launch(Dispatchers.IO) {
+            analysisMutex.withLock {
+                val text = synchronized(treeLock) {
+                    tree.toSgf(includeAnalysis = includeAnalysis, komi = 7.5, app = "GoNPU:${BuildConfig.VERSION_NAME}")
+                }
+                try {
+                    val out = a.contentResolver.openOutputStream(uri, "wt")
+                        ?: throw IllegalStateException("无法打开输出")
+                    out.use { it.write(text.toByteArray(Charsets.UTF_8)) }
+                    _analysis.update {
+                        it.copy(status = if (includeAnalysis) "已导出带分析 SGF（含 LZ/WV/DM 与注释）" else "已导出 SGF")
+                    }
+                } catch (e: Exception) {
+                    _analysis.update { it.copy(status = "导出 SGF 失败：${e.message}") }
+                }
+            }
+        }
+    }
+
+    /** 对弈页导出当前棋局 SGF（不含分析）。 */
+    fun exportGameSgf(uri: Uri) {
+        val a = getApplication<Application>()
+        viewModelScope.launch(Dispatchers.IO) {
+            gameMutex.withLock {
+                val t = GameTree()
+                for (m in goGame.moves) t.playAt(m.vertex, m.color)
+                val text = t.toSgf(includeAnalysis = false, komi = 7.5, app = "GoNPU:${BuildConfig.VERSION_NAME}")
+                try {
+                    a.contentResolver.openOutputStream(uri, "wt")?.use { it.write(text.toByteArray(Charsets.UTF_8)) }
+                        ?: throw IllegalStateException("无法打开输出")
+                    publishLocked(status = "已导出对局 SGF")
+                } catch (e: Exception) {
+                    publishLocked(status = "导出 SGF 失败：${e.message}")
+                }
+            }
+        }
+    }
+
+    // ------------------------------------------------------------ 模型管理 / HumanSL
+
+    fun refreshModels() {
+        val a = getApplication<Application>()
+        val dirs = listOfNotNull(
+            File(a.filesDir, "models"),
+            a.getExternalFilesDir(null)?.let { File(it, "models") },
+        )
+        val cur = _ui.value.modelPath
+        val out = mutableListOf<ModelEntry>()
+        for (dir in dirs) {
+            val files = dir.listFiles()?.filter { it.isFile } ?: continue
+            val bases = files.filter { it.name.endsWith(".bin.gz") }
+                .map { it.name.removeSuffix(".bin.gz") }
+                .distinct()
+            for (base in bases) {
+                val stub = File(dir, "$base.bin.gz")
+                val dlc = File(dir, "$base.dlc")
+                val tfl = File(dir, "$base.tflite")
+                val pkgFiles = listOfNotNull(stub, dlc.takeIf { it.isFile }, tfl.takeIf { it.isFile })
+                val total = pkgFiles.sumOf { it.length() }
+                when (val r = ModelValidator.validate(pkgFiles)) {
+                    is ValidationResult.Valid -> {
+                        val p = r.pkg
+                        val summary = buildString {
+                            append("后端=${p.backend} · ")
+                            append(if (p.weightKind == WeightKind.STUB) "存根" else "真权重")
+                            append(" · ").append(if (p.runnable) "可运行" else "不可运行")
+                            if (p.requiresHumanProfile) append(" · 需人味段位")
+                            if (p.requiresForceMaxNNSize) append(" · 需大棋盘")
+                            append(" · ").append(formatBytes(total))
+                        }
+                        out.add(
+                            ModelEntry(
+                                baseName = base,
+                                stubPath = stub.absolutePath,
+                                summary = summary,
+                                runnable = p.runnable,
+                                isCurrent = stub.absolutePath == cur || stub.path == cur,
+                                requiresHumanProfile = p.requiresHumanProfile,
+                                requiresForceMaxNNSize = p.requiresForceMaxNNSize,
+                                backend = p.backend.name,
+                                totalBytes = total,
+                            ),
+                        )
+                    }
+                    is ValidationResult.Invalid -> {
+                        out.add(
+                            ModelEntry(
+                                baseName = base,
+                                stubPath = stub.absolutePath,
+                                summary = "无效：${r.message}",
+                                runnable = false,
+                                isCurrent = stub.absolutePath == cur,
+                                requiresHumanProfile = false,
+                                requiresForceMaxNNSize = false,
+                                backend = "-",
+                                totalBytes = total,
+                            ),
+                        )
+                    }
+                }
+            }
+        }
+        _models.value = out.sortedBy { it.baseName.lowercase() }
+    }
+
+    fun selectModel(stubPath: String) {
+        val model = File(stubPath)
+        if (!model.isFile) {
+            _ui.update { it.copy(storageHint = "模型文件不存在：$stubPath") }
+            refreshModels()
+            return
+        }
+        _ui.update {
+            it.copy(
+                modelPath = model.absolutePath,
+                storageHint = "已设为当前模型；若引擎正在运行，请重新启动引擎使其生效",
+            )
+        }
+        refreshModelSummary()
+        refreshModels()
+    }
+
+    fun deleteModel(baseName: String, stubPath: String) {
+        val a = getApplication<Application>()
+        val stub = File(stubPath)
+        val dir = stub.parentFile ?: File(a.filesDir, "models")
+        for (ext in listOf(".bin.gz", ".dlc", ".tflite", ".dlc.cache")) {
+            val f = File(dir, baseName + ext)
+            if (f.isFile) runCatching { f.delete() }
+        }
+        _ui.update { it.copy(storageHint = "已删除模型 $baseName") }
+        refreshModels()
+        refreshModelSummary()
+    }
+
+    fun refreshHumanProfiles() {
+        refreshModels()
     }
 
     private fun stoneName(s: Stone): String = when (s) {
@@ -908,6 +1259,7 @@ class DebugViewModel(app: Application) : AndroidViewModel(app) {
             if (picked != null) {
                 _ui.update { it.copy(modelPath = picked.absolutePath, storageHint = "已导入 ${copied.size} 个文件到 ${dir.absolutePath}") }
                 refreshModelSummary()
+                refreshModels()
             } else {
                 _ui.update { it.copy(storageHint = "已复制 ${copied.size} 个文件，但没选到 .bin.gz 存根：请连同名存根与加速文件一起选择") }
             }
@@ -968,6 +1320,7 @@ class DebugViewModel(app: Application) : AndroidViewModel(app) {
             }
             if (st is EngineState.Failed || st is EngineState.Stopped) {
                 needsResync = true
+                analysisSyncedOnce = false
             }
             var hint = ""
             if (st is EngineState.Failed) {
@@ -988,6 +1341,7 @@ class DebugViewModel(app: Application) : AndroidViewModel(app) {
         f.onStderr = { refreshLogs() }
         f.onAnalyze = { snap ->
             _ui.update { it.copy(analyze = snap, analyzeFrames = it.analyzeFrames + 1) }
+            recordAnalysisSnapshot(snap)
         }
         f.onAnalyzeEnd = { end ->
             _ui.update { it.copy(lastAnalyzeEnd = describeEnd(end)) }
@@ -1484,6 +1838,7 @@ class DebugViewModel(app: Application) : AndroidViewModel(app) {
         val summary = when (val r = ModelValidator.validate(candidates)) {
             is ValidationResult.Valid -> {
                 val p = r.pkg
+                _ui.update { it.copy(requiresHumanProfile = p.requiresHumanProfile) }
                 buildString {
                     append("后端=${p.backend} · ")
                     append(if (p.weightKind == WeightKind.STUB) "存根" else "真权重")
@@ -1494,7 +1849,10 @@ class DebugViewModel(app: Application) : AndroidViewModel(app) {
                     append(" · ").append(formatBytes(p.sizeBytes))
                 }
             }
-            is ValidationResult.Invalid -> "校验失败：${r.message}"
+            is ValidationResult.Invalid -> {
+                _ui.update { it.copy(requiresHumanProfile = false) }
+                "校验失败：${r.message}"
+            }
         }
         _ui.update { it.copy(modelSummary = summary) }
     }

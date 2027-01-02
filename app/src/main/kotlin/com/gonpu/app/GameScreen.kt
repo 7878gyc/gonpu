@@ -1,5 +1,7 @@
 package com.gonpu.app
 
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -22,6 +24,8 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
@@ -30,6 +34,9 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -51,25 +58,29 @@ import com.gonpu.engine.analyze.AnalyzeSnapshot
 import com.gonpu.engine.coord.Coord
 import java.util.Locale
 import kotlin.math.abs
+import kotlin.math.min
 import kotlin.math.roundToInt
 
 /**
- * M1 对弈页：19 路棋盘 + 人（黑）机（白）对弈 + 实时分析叠加（胜率条 / 候选点 / 形势）。
- * 所有引擎交互都在 [DebugViewModel] 的对局方法里完成，这里只做展示与点击分发。
+ * 「对弈」页：19 路人（黑）机（白）对弈；默认关闭候选/形势（可在「更多」里打开）。
+ * 顶部「← 回分析」切回分析主页；分析开关在引擎就绪横条上。
  */
 @Composable
-fun GameScreen(vm: DebugViewModel) {
+fun GameScreen(vm: DebugViewModel, onOpenAnalysis: () -> Unit) {
     val ui by vm.ui.collectAsState()
     val g by vm.game.collectAsState()
     val scroll = rememberScrollState()
+    var menuOpen by remember { mutableStateOf(false) }
+
+    val exportLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.CreateDocument("application/x-go-sgf"),
+    ) { uri -> if (uri != null) vm.exportGameSgf(uri) }
 
     val engineAlive = ui.state is EngineState.Ready ||
         ui.state is EngineState.Analyzing ||
         ui.state is EngineState.Searching
 
-    // 进入对弈页签：未开局自动开新局 / 已开局则把引擎棋盘恢复成本地棋局
     LaunchedEffect(Unit) { vm.onGameTabEnter() }
-    // 停留在本页期间引擎变成 Ready（如刚点启动）：自动开新局
     LaunchedEffect(ui.state) {
         if (ui.state is EngineState.Ready) vm.onGameEngineReady()
     }
@@ -80,15 +91,30 @@ fun GameScreen(vm: DebugViewModel) {
             .verticalScroll(scroll)
             .padding(horizontal = 10.dp, vertical = 8.dp),
     ) {
-        // ---- 顶部状态 ----
-        EngineStatusRow(ui, onStart = vm::start, alive = engineAlive, busy = ui.busy)
+        // ---- 标题 + 回分析 ----
+        Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
+            Text("对弈", fontSize = 18.sp, fontWeight = FontWeight.Bold, modifier = Modifier.weight(1f))
+            OutlinedButton(
+                onClick = onOpenAnalysis,
+                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
+            ) { Text("← 回分析", fontSize = 13.sp) }
+        }
         Spacer(Modifier.height(6.dp))
 
-        // ---- 胜率条 ----
+        // ---- 引擎状态（含分析开关） ----
+        EngineStatusRow(
+            ui = ui,
+            onStart = vm::start,
+            alive = engineAlive,
+            busy = ui.busy,
+            analyzeOn = g.analyzeOn,
+            onToggleAnalyze = vm::toggleAnalyze,
+        )
+        Spacer(Modifier.height(6.dp))
+
         WinrateBar(g.toMove, ui.analyze)
         Spacer(Modifier.height(6.dp))
 
-        // ---- 棋盘 ----
         GameBoard(
             cells = g.cells,
             lastX = g.lastX,
@@ -104,7 +130,6 @@ fun GameScreen(vm: DebugViewModel) {
         )
         Spacer(Modifier.height(6.dp))
 
-        // ---- 对局信息 ----
         val sideText = if (g.toMove == 1) "黑方行棋" else "白方行棋"
         val who = if (g.toMove == g.humanColor) "（你）" else "（AI）"
         Text(
@@ -157,24 +182,6 @@ fun GameScreen(vm: DebugViewModel) {
         }
         Spacer(Modifier.height(4.dp))
         Row(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.fillMaxWidth()) {
-            OutlinedButton(
-                onClick = vm::toggleAnalyze,
-                enabled = engineAlive,
-                modifier = Modifier.weight(1f),
-                contentPadding = PaddingValues(horizontal = 2.dp, vertical = 4.dp),
-            ) { Text(if (g.analyzeOn) "分析:开" else "分析:关", fontSize = 12.sp, maxLines = 1) }
-            OutlinedButton(
-                onClick = vm::toggleOwnership,
-                enabled = engineAlive,
-                modifier = Modifier.weight(1f),
-                contentPadding = PaddingValues(horizontal = 2.dp, vertical = 4.dp),
-            ) { Text(if (g.showOwnership) "形势:开" else "形势:关", fontSize = 12.sp, maxLines = 1) }
-            OutlinedButton(
-                onClick = vm::toggleCandidates,
-                enabled = engineAlive,
-                modifier = Modifier.weight(1f),
-                contentPadding = PaddingValues(horizontal = 2.dp, vertical = 4.dp),
-            ) { Text(if (g.showCandidates) "候选:开" else "候选:关", fontSize = 12.sp, maxLines = 1) }
             if (g.aiThinking) {
                 OutlinedButton(
                     onClick = vm::cancelAi,
@@ -189,13 +196,37 @@ fun GameScreen(vm: DebugViewModel) {
                     contentPadding = PaddingValues(horizontal = 2.dp, vertical = 4.dp),
                 ) { Text("AI 走一手", fontSize = 12.sp, maxLines = 1) }
             }
+            Box(modifier = Modifier.weight(1f)) {
+                OutlinedButton(
+                    onClick = { menuOpen = true },
+                    modifier = Modifier.fillMaxWidth(),
+                    contentPadding = PaddingValues(horizontal = 2.dp, vertical = 4.dp),
+                ) { Text("更多 ▾", fontSize = 12.sp, maxLines = 1) }
+                DropdownMenu(expanded = menuOpen, onDismissRequest = { menuOpen = false }) {
+                    DropdownMenuItem(
+                        text = { Text(if (g.showOwnership) "形势: 开 ✓" else "形势: 关") },
+                        onClick = { vm.toggleOwnership(); menuOpen = false },
+                    )
+                    DropdownMenuItem(
+                        text = { Text(if (g.showCandidates) "候选: 开 ✓" else "候选: 关") },
+                        onClick = { vm.toggleCandidates(); menuOpen = false },
+                    )
+                    DropdownMenuItem(
+                        text = { Text("导出对局 SGF") },
+                        onClick = {
+                            menuOpen = false
+                            exportLauncher.launch("gonpu-game-${System.currentTimeMillis() / 1000}.sgf")
+                        },
+                    )
+                }
+            }
         }
 
-        // ---- AI 思考强度 ----
+        // ---- AI 思考时间 ----
         Spacer(Modifier.height(4.dp))
         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
             Text("AI 每步上限:", style = MaterialTheme.typography.bodySmall)
-            for (sec in listOf(2, 5, 10, 20)) {
+            for (sec in listOf(5, 10, 20, 30)) {
                 val selected = g.aiSeconds == sec
                 OutlinedButton(
                     onClick = { vm.setAiSeconds(sec) },
@@ -216,7 +247,7 @@ fun GameScreen(vm: DebugViewModel) {
         Spacer(Modifier.height(6.dp))
         AnalyzeSummary(ui.analyze, g.toMove, g.analyzeOn)
 
-        // ---- 状态行 ----
+        // ---- 状态行（只显示人话，引擎原始日志留在调试页） ----
         if (g.status.isNotEmpty()) {
             Spacer(Modifier.height(4.dp))
             Text(
@@ -233,12 +264,15 @@ fun GameScreen(vm: DebugViewModel) {
     }
 }
 
+/** 引擎状态横条；[analyzeOn]/[onToggleAnalyze] 非空时右侧带「分析:开/关」按钮。 */
 @Composable
 internal fun EngineStatusRow(
     ui: DebugUiState,
     onStart: () -> Unit,
     alive: Boolean,
     busy: Boolean,
+    analyzeOn: Boolean? = null,
+    onToggleAnalyze: (() -> Unit)? = null,
 ) {
     val st = ui.state
     val (label, color) = when (st) {
@@ -267,6 +301,19 @@ internal fun EngineStatusRow(
                 )
                 Spacer(Modifier.width(6.dp))
                 Text(label, fontSize = 12.sp, fontWeight = FontWeight.SemiBold, modifier = Modifier.weight(1f))
+                if (analyzeOn != null && onToggleAnalyze != null && alive) {
+                    OutlinedButton(
+                        onClick = onToggleAnalyze,
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                    ) {
+                        Text(
+                            if (analyzeOn) "分析:开" else "分析:关",
+                            fontSize = 11.sp,
+                            maxLines = 1,
+                        )
+                    }
+                    Spacer(Modifier.width(4.dp))
+                }
                 if (!alive && !busy) {
                     Button(onClick = onStart, contentPadding = PaddingValues(horizontal = 10.dp, vertical = 2.dp)) {
                         Text("启动引擎", fontSize = 12.sp)
@@ -281,7 +328,7 @@ internal fun EngineStatusRow(
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
                 Text(
-                    "首次使用请到「调试」页导入模型与运行库；点「启动引擎」加载模型。",
+                    "首次使用请到「模型」页导入模型，「调试」页导入运行库；点「启动引擎」加载模型。",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.tertiary,
                 )
@@ -320,10 +367,9 @@ internal fun WinrateBar(toMove: Int, analyze: AnalyzeSnapshot?) {
             Spacer(Modifier.weight(1f))
             Text(
                 if (blackLead != null) {
-                    val s = if (blackLead >= 0) "黑领先 ${String.format(Locale.US, "%.1f", blackLead)} 目"
+                    if (blackLead >= 0) "黑领先 ${String.format(Locale.US, "%.1f", blackLead)} 目"
                     else "白领先 ${String.format(Locale.US, "%.1f", -blackLead)} 目"
-                    "scoreLead: $s"
-                } else "scoreLead: —",
+                } else "目差 —",
                 fontSize = 11.sp,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
@@ -369,7 +415,10 @@ internal fun WinrateBar(toMove: Int, analyze: AnalyzeSnapshot?) {
     }
 }
 
-/** 19 路棋盘 Canvas（对弈/分析共用：摆子、形势、候选、最后一手都按参数绘制）。 */
+/**
+ * 19 路棋盘 Canvas（对弈/分析共用）。
+ * 候选点参考 LizzieYzy 风格：彩色圆底 + 序号，旁边胜率百分比标签。
+ */
 @Composable
 internal fun GameBoard(
     cells: List<Int>,
@@ -393,7 +442,7 @@ internal fun GameBoard(
             .background(woodColor)
             .pointerInput(Unit) {
                 detectTapGestures { off ->
-                    val minDim = minOf(size.width.toFloat(), size.height.toFloat())
+                    val minDim = min(size.width.toFloat(), size.height.toFloat())
                     val cell = minDim / (n + 1f)
                     val pad = (minDim - cell * (n - 1)) / 2f
                     val gx = (off.x - pad) / cell
@@ -408,7 +457,7 @@ internal fun GameBoard(
                 }
             },
     ) {
-        val minDim = minOf(size.width, size.height)
+        val minDim = min(size.width, size.height)
         val cell = minDim / (n + 1f)
         val pad = (minDim - cell * (n - 1)) / 2f
         val gridEnd = pad + cell * (n - 1)
@@ -471,27 +520,46 @@ internal fun GameBoard(
             drawCircle(Color(0xFFE53935), radius = cell * 0.15f, center = center)
         }
 
-        // 候选点（前 3）：底色圆 + 胜率数字
+        // 候选点（LizzieYzy 风格：彩色圆 + 序号，旁标胜率%）
         if (showCandidates) {
+            val palette = intArrayOf(
+                0xFF009688.toInt(),
+                0xFF3F51B5.toInt(),
+                0xFFEF6C00.toInt(),
+            )
             val top = analyze?.moves.orEmpty()
                 .sortedBy { it.order ?: Int.MAX_VALUE }
                 .take(3)
             top.forEachIndexed { idx, mv ->
                 val p = Coord.fromGtp(mv.move) ?: return@forEachIndexed
                 val center = Offset(pad + p.first * cell, pad + p.second * cell)
-                val discColor = if (toMove == 1) Color(0xDD1B1B1B) else Color(0xDDFFFFFF)
-                val textColor = if (toMove == 1) Color.White else Color(0xFF111111)
-                drawCircle(discColor, radius = cell * 0.43f, center = center)
-                drawCircle(Color(0xFF29B6F6), radius = cell * 0.43f, center = center, style = Stroke(width = cell * 0.06f))
-                val label = mv.winrate?.let { (it * 100f).roundToInt().toString() } ?: "${idx + 1}"
-                val layout = textMeasurer.measure(
-                    AnnotatedString(label),
-                    style = TextStyle(color = textColor, fontSize = (cell * 0.34f).toSp(), fontWeight = FontWeight.Bold),
+                val base = Color(palette[idx % palette.size])
+                drawCircle(base.copy(alpha = 0.92f), radius = cell * 0.40f, center = center)
+                drawCircle(Color.White, radius = cell * 0.40f, center = center, style = Stroke(width = cell * 0.05f))
+                val rankLayout = textMeasurer.measure(
+                    AnnotatedString("${idx + 1}"),
+                    style = TextStyle(color = Color.White, fontSize = (cell * 0.36f).toSp(), fontWeight = FontWeight.Bold),
                 )
                 drawText(
-                    layout,
-                    topLeft = Offset(center.x - layout.size.width / 2f, center.y - layout.size.height / 2f),
+                    rankLayout,
+                    topLeft = Offset(center.x - rankLayout.size.width / 2f, center.y - rankLayout.size.height / 2f),
                 )
+                mv.winrate?.let { wr ->
+                    val label = "${(wr * 100f).roundToInt()}"
+                    val labelLayout = textMeasurer.measure(
+                        AnnotatedString(label),
+                        style = TextStyle(color = Color(0xFF212121), fontSize = (cell * 0.26f).toSp(), fontWeight = FontWeight.Bold),
+                    )
+                    val lx = (center.x + cell * 0.34f).coerceAtMost(pad + gridEnd + cell * 0.4f)
+                    val ly = (center.y - cell * 0.52f).coerceAtLeast(pad - cell * 0.35f)
+                    drawRoundRect(
+                        color = Color(0xCCFFF8E1),
+                        topLeft = Offset(lx - 2f, ly - 1f),
+                        size = Size(labelLayout.size.width + 4f, labelLayout.size.height + 2f),
+                        cornerRadius = CornerRadius(cell * 0.08f),
+                    )
+                    drawText(labelLayout, topLeft = Offset(lx, ly))
+                }
             }
         }
     }
@@ -523,4 +591,4 @@ internal fun AnalyzeSummary(analyze: AnalyzeSnapshot?, toMove: Int, analyzeOn: B
     }
 }
 
-private fun pct(v: Float): String = String.format(Locale.US, "%.1f%%", v * 100f)
+internal fun pct(v: Float): String = String.format(Locale.US, "%.1f%%", v * 100f)
